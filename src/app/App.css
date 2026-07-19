@@ -1,7 +1,7 @@
 .monitor {
   position: relative;
   width: calc(228px * var(--ui-scale));
-  height: calc(34px * var(--ui-scale));
+  height: calc(40px * var(--ui-scale));
   color: #eef1ed;
 }
 
@@ -17,7 +17,7 @@
 
 .capsule {
   width: calc(228px * var(--ui-scale));
-  height: calc(34px * var(--ui-scale));
+  height: calc(40px * var(--ui-scale));
   display: grid;
   grid-template-columns: calc(7px * var(--ui-scale)) 1fr calc(18px * var(--ui-scale));
   align-items: center;
@@ -41,11 +41,8 @@
 .capsule__countdown { font-size: calc(8px * var(--ui-scale)); font-variant-numeric: tabular-nums; white-space: nowrap; opacity: .85; }
 .capsule__track, .allowance__track { display: block; height: calc(3px * var(--ui-scale)); overflow: hidden; background: color-mix(in srgb, var(--text) 22%, transparent); border-radius: 1px; }
 .capsule__track span, .allowance__fill { display: block; height: 100%; background: currentColor; }
-.capsule__waiting { font-size: calc(11px * var(--ui-scale)); letter-spacing: .02em; }
+.capsule__waiting { font-size: calc(11px * var(--ui-scale)); }
 .capsule__chevron { font-size: calc(16px * var(--ui-scale)); text-align: center; }
-.drag-handle { position: absolute; z-index: 2; top: 50%; left: 2px; width: 14px; height: 24px; padding: 0; transform: translateY(-50%); color: var(--text); background: transparent; border: 0; border-radius: 999px; cursor: grab; opacity: .7; }
-.drag-handle:active { cursor: grabbing; }
-.drag-handle:focus-visible { outline: 2px solid var(--text); }
 
 .detail-card {
   width: 100%;
@@ -68,7 +65,7 @@ h1 { margin: 2px 0 0; font-size: calc(14px * var(--ui-scale)); font-weight: 650;
 .allowance__track { margin-top: calc(5px * var(--ui-scale)); color: var(--accent); background: #333836; }
 .allowance__reset { margin-top: 4px; color: #7f8882; font-size: calc(8px * var(--ui-scale)); font-variant-numeric: tabular-nums; }
 .tokens { margin-top: calc(11px * var(--ui-scale)); padding-top: calc(9px * var(--ui-scale)); border-top: 1px solid #363b38; }
-.tokens__total span { color: var(--muted); font-size: calc(8px * var(--ui-scale)); letter-spacing: .06em; }
+.tokens__total span { color: var(--muted); font-size: calc(8px * var(--ui-scale)); }
 .tokens__total strong { font-size: calc(15px * var(--ui-scale)); font-variant-numeric: tabular-nums; }
 .tokens__grid { display: grid; grid-template-columns: 1fr 1fr; gap: 5px 10px; margin: 7px 0 0; }
 .tokens__grid div { display: flex; justify-content: space-between; gap: 8px; }

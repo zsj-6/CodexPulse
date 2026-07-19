@@ -28,7 +28,7 @@ export function DetailCard({ snapshot }: DetailCardProps) {
 
       <section className="tokens" aria-labelledby="token-heading">
         <div className="tokens__total">
-          <span id="token-heading">总令牌</span>
+          <span id="token-heading">当前会话 Token</span>
           <strong>{number.format(snapshot.tokens.totalTokens)}</strong>
         </div>
         <dl className="tokens__grid">

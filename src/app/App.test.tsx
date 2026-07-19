@@ -41,6 +41,7 @@ const DUAL_WINDOW_SNAPSHOT: UsageSnapshot = {
 describe("App", () => {
   beforeEach(() => {
     localStorage.clear();
+    startDragging.mockReset();
     mockUseUsageSnapshot.mockReset();
     updateAppearance.mockReset();
     setAutostart.mockReset();
@@ -66,9 +67,11 @@ describe("App", () => {
     render(<App />);
     expect(screen.getByTestId("capsule-window")).toHaveTextContent("20%");
     expect(screen.getByTestId("reset-countdown")).toBeInTheDocument();
-    expect(screen.getByTestId("capsule-window")).toHaveTextContent("7天");
+    expect(screen.getByTestId("capsule-window")).not.toHaveTextContent("1周");
     await userEvent.click(screen.getByRole("button", { name: "展开额度详情" }));
     expect(screen.getAllByTestId("allowance-window")).toHaveLength(2);
+    expect(screen.getByText("1周 窗口")).toBeInTheDocument();
+    expect(screen.getByText("当前会话 Token")).toBeInTheDocument();
     expect(screen.getByText("2,000")).toBeInTheDocument();
   });
 
@@ -82,12 +85,123 @@ describe("App", () => {
     expect(screen.getByTestId("reset-countdown")).toHaveTextContent("1m");
   });
 
-  it("has a native drag handle separate from click-to-expand", () => {
+  it("starts native dragging after a long press anywhere on the compact surface", () => {
+    vi.useFakeTimers();
     mockUseUsageSnapshot.mockReturnValue(DUAL_WINDOW_SNAPSHOT);
     render(<App />);
-    fireEvent.pointerDown(screen.getByRole("button", { name: "移动悬浮窗" }), { button: 0 });
+
+    const surface = screen.getByTestId("monitor-surface");
+    fireEvent.pointerDown(surface, { button: 0 });
+    act(() => vi.advanceTimersByTime(199));
+    expect(startDragging).not.toHaveBeenCalled();
+    act(() => vi.advanceTimersByTime(1));
     expect(startDragging).toHaveBeenCalledOnce();
     expect(screen.queryByRole("complementary")).not.toBeInTheDocument();
+  });
+
+  it("keeps a short capsule click available without starting a drag", () => {
+    vi.useFakeTimers();
+    mockUseUsageSnapshot.mockReturnValue(DUAL_WINDOW_SNAPSHOT);
+    render(<App />);
+
+    const surface = screen.getByTestId("monitor-surface");
+    const capsule = screen.getByRole("button", { name: "展开额度详情" });
+    fireEvent.pointerDown(surface, { button: 0 });
+    act(() => vi.advanceTimersByTime(100));
+    fireEvent.pointerUp(surface, { button: 0 });
+    fireEvent.click(capsule);
+
+    expect(startDragging).not.toHaveBeenCalled();
+    expect(screen.getByRole("complementary", { name: "Codex 额度详情" })).toBeInTheDocument();
+  });
+
+  it("also starts native dragging from a long press on the expanded detail surface", () => {
+    vi.useFakeTimers();
+    mockUseUsageSnapshot.mockReturnValue(DUAL_WINDOW_SNAPSHOT);
+    render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: "展开额度详情" }));
+
+    const detail = screen.getByRole("complementary", { name: "Codex 额度详情" });
+    fireEvent.pointerDown(detail, { button: 0 });
+    act(() => vi.advanceTimersByTime(200));
+
+    expect(startDragging).toHaveBeenCalledOnce();
+  });
+
+  it("does not start dragging from interactive targets or no-drag descendants", () => {
+    vi.useFakeTimers();
+    mockUseUsageSnapshot.mockReturnValue(DUAL_WINDOW_SNAPSHOT);
+    render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: "展开额度详情" }));
+
+    const surface = screen.getByTestId("monitor-surface");
+    const noDrag = document.createElement("div");
+    noDrag.dataset.noDrag = "";
+    const noDragChild = document.createElement("span");
+    noDrag.append(noDragChild);
+    const link = document.createElement("a");
+    link.href = "#details";
+    const tab = document.createElement("div");
+    tab.setAttribute("role", "tab");
+    surface.append(noDrag, link, tab);
+
+    for (const target of [
+      screen.getByRole("button", { name: "收起额度详情" }),
+      screen.getByLabelText("Accent color"),
+      screen.getByText("Accent"),
+      screen.getByRole("link"),
+      screen.getByRole("tab"),
+      noDragChild,
+    ]) {
+      fireEvent.pointerDown(target, { button: 0, pointerId: 1 });
+      act(() => vi.advanceTimersByTime(200));
+    }
+
+    expect(startDragging).not.toHaveBeenCalled();
+  });
+
+  it("clears the pending drag on pointer release and cancellation", () => {
+    vi.useFakeTimers();
+    mockUseUsageSnapshot.mockReturnValue(DUAL_WINDOW_SNAPSHOT);
+    render(<App />);
+    const surface = screen.getByTestId("monitor-surface");
+
+    fireEvent.pointerDown(surface, { button: 0, pointerId: 1 });
+    fireEvent.pointerUp(surface, { button: 0, pointerId: 1 });
+    act(() => vi.advanceTimersByTime(200));
+    expect(startDragging).not.toHaveBeenCalled();
+
+    fireEvent.pointerDown(surface, { button: 0, pointerId: 2 });
+    fireEvent.pointerCancel(surface, { pointerId: 2 });
+    act(() => vi.advanceTimersByTime(200));
+    expect(startDragging).not.toHaveBeenCalled();
+  });
+
+  it("suppresses the click that follows a completed drag", () => {
+    vi.useFakeTimers();
+    mockUseUsageSnapshot.mockReturnValue(DUAL_WINDOW_SNAPSHOT);
+    render(<App />);
+    const surface = screen.getByTestId("monitor-surface");
+
+    fireEvent.pointerDown(surface, { button: 0, pointerId: 1 });
+    act(() => vi.advanceTimersByTime(200));
+    fireEvent.pointerUp(surface, { button: 0, pointerId: 1 });
+    fireEvent.click(screen.getByRole("button", { name: "展开额度详情" }));
+
+    expect(startDragging).toHaveBeenCalledOnce();
+    expect(screen.queryByRole("complementary")).not.toBeInTheDocument();
+  });
+
+  it("removes the old dedicated drag control and uses compact copy", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime((DUAL_WINDOW_SNAPSHOT.windows[1].resetsAt - (6 * 86_400 + 16 * 3_600)) * 1_000);
+    mockUseUsageSnapshot.mockReturnValue(DUAL_WINDOW_SNAPSHOT);
+    render(<App />);
+
+    expect(screen.queryByRole("button", { name: "移动悬浮窗" })).not.toBeInTheDocument();
+    expect(screen.getByTestId("capsule-window")).not.toHaveTextContent("1周");
+    expect(screen.getByTestId("capsule-window")).not.toHaveTextContent("7天");
+    expect(screen.getByTestId("reset-countdown")).toHaveTextContent("6days 16h");
   });
 
   it("breaks equally constrained windows by the earliest reset time", () => {

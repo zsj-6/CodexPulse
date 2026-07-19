@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type PointerEvent } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Capsule } from "../components/Capsule";
@@ -15,16 +15,63 @@ import {
 } from "./preferences";
 import "./App.css";
 
+const WINDOW_DRAG_HOLD_MS = 200;
+
 export default function App() {
   const snapshot = useUsageSnapshot();
   const { settings, updateAppearance, setAutostart, error } = useAppSettings();
   const [expanded, setExpanded] = useState(false);
   const [settingsFocusRequest, setSettingsFocusRequest] = useState(0);
   const settingsSection = useRef<HTMLElement>(null);
+  const dragHoldTimer = useRef<number | undefined>(undefined);
+  const dragPointerId = useRef<number | undefined>(undefined);
+  const dragStarted = useRef(false);
+  const suppressNextToggle = useRef(false);
   const preferences = settings.appearance;
   const collapse = useCallback(() => setExpanded(false), []);
   const autoCollapse = useAutoCollapse({ delayMs: 1000, enabled: expanded, onCollapse: collapse });
   const constrainedWindow = snapshot ? selectConstrainedWindow(snapshot.windows) : undefined;
+
+  const clearPendingDrag = useCallback(() => {
+    if (dragHoldTimer.current !== undefined) {
+      globalThis.clearTimeout(dragHoldTimer.current);
+      dragHoldTimer.current = undefined;
+    }
+    dragPointerId.current = undefined;
+    dragStarted.current = false;
+  }, []);
+
+  const beginDragHold = useCallback((event: PointerEvent<HTMLElement>) => {
+    const target = event.target instanceof Element ? event.target : undefined;
+    if (
+      event.button !== 0 ||
+      target?.closest(
+        "[data-no-drag], button, [role='button'], [role='tab'], [role='link'], a[href], input, label, select, textarea, summary, [contenteditable=''], [contenteditable='true']",
+      )
+    ) {
+      clearPendingDrag();
+      return;
+    }
+
+    clearPendingDrag();
+    suppressNextToggle.current = false;
+    dragPointerId.current = event.pointerId;
+    dragHoldTimer.current = globalThis.setTimeout(() => {
+      dragHoldTimer.current = undefined;
+      if (dragPointerId.current !== event.pointerId) return;
+      dragStarted.current = true;
+      suppressNextToggle.current = true;
+      void Promise.resolve(getCurrentWindow().startDragging()).catch(() => {});
+    }, WINDOW_DRAG_HOLD_MS);
+  }, [clearPendingDrag]);
+
+  const endDragHold = useCallback((event: PointerEvent<HTMLElement>) => {
+    if (dragPointerId.current === undefined || dragPointerId.current === event.pointerId) {
+      clearPendingDrag();
+    }
+  }, [clearPendingDrag]);
+
+  useEffect(() => clearPendingDrag, [clearPendingDrag]);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -92,26 +139,20 @@ export default function App() {
       onPointerEnter={autoCollapse.onPointerEnter}
       onPointerLeave={onPointerLeave}
       onFocusCapture={autoCollapse.onFocusCapture}
+      onPointerDown={beginDragHold}
+      onPointerUp={endDragHold}
+      onPointerCancel={endDragHold}
     >
-      <button
-        className="drag-handle"
-        type="button"
-        aria-label="移动悬浮窗"
-        title="拖动悬浮窗"
-        onPointerDown={(event) => {
-          if (event.button === 0 && "__TAURI_INTERNALS__" in globalThis) {
-            void getCurrentWindow().startDragging();
-          } else if (event.button === 0) {
-            void Promise.resolve(getCurrentWindow().startDragging()).catch(() => {});
-          }
-        }}
-      >
-        <span aria-hidden="true">⋮</span>
-      </button>
       <Capsule
         window={constrainedWindow}
         expanded={expanded}
-        onToggle={() => setExpanded((value) => !value)}
+        onToggle={() => {
+          if (suppressNextToggle.current) {
+            suppressNextToggle.current = false;
+            return;
+          }
+          setExpanded((value) => !value);
+        }}
       />
       {expanded && snapshot ? <DetailCard snapshot={snapshot} /> : null}
       {expanded ? (
