@@ -5,6 +5,8 @@ pub mod usage;
 
 use commands::get_usage_snapshot;
 use desktop::autostart::reconcile_autostart;
+#[cfg(desktop)]
+use desktop::tray::setup_tray;
 use desktop::window::{show_main_window, start_position_persistence, DesktopState};
 use settings::{
     commands::{get_settings, migrate_legacy_appearance, set_autostart, update_appearance},
@@ -49,6 +51,17 @@ pub fn run() {
 
             tauri::async_runtime::block_on(reconcile_autostart(app.handle(), &settings_state))
                 .map_err(|_| "autostart reconciliation unavailable")?;
+
+            #[cfg(desktop)]
+            {
+                match setup_tray(app.handle()) {
+                    Ok(tray) => app.manage(tray),
+                    Err(_) => {
+                        eprintln!("system tray unavailable");
+                        false
+                    }
+                };
+            }
 
             if show_main_window(app.handle()).is_err() {
                 eprintln!("main window startup restore failed");

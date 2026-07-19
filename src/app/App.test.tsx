@@ -11,10 +11,14 @@ vi.mock("../hooks/useUsageSnapshot", () => ({ useUsageSnapshot: vi.fn() }));
 vi.mock("../hooks/useAppSettings", () => ({ useAppSettings: vi.fn() }));
 const startDragging = vi.fn();
 vi.mock("@tauri-apps/api/window", () => ({ getCurrentWindow: () => ({ startDragging }) }));
+const eventMocks = vi.hoisted(() => ({ listen: vi.fn() }));
+vi.mock("@tauri-apps/api/event", () => eventMocks);
 const mockUseUsageSnapshot = vi.mocked(useUsageSnapshot);
 const mockUseAppSettings = vi.mocked(useAppSettings);
 const updateAppearance = vi.fn();
 const setAutostart = vi.fn();
+const unlistenOpenSettings = vi.fn();
+let emitOpenSettings: (() => void) | undefined;
 
 const SETTINGS: AppSettings = {
   schemaVersion: 1,
@@ -40,6 +44,15 @@ describe("App", () => {
     mockUseUsageSnapshot.mockReset();
     updateAppearance.mockReset();
     setAutostart.mockReset();
+    eventMocks.listen.mockReset();
+    unlistenOpenSettings.mockReset();
+    emitOpenSettings = undefined;
+    eventMocks.listen.mockImplementation(async (event, handler) => {
+      if (event === "window://open-settings") {
+        emitOpenSettings = () => handler({ event, id: 1, payload: null });
+      }
+      return unlistenOpenSettings;
+    });
     mockUseAppSettings.mockReturnValue({ settings: SETTINGS, updateAppearance, setAutostart, error: null });
   });
 
@@ -197,5 +210,42 @@ describe("App", () => {
 
     expect(screen.getByRole("checkbox", { name: "开机启动" })).toBeChecked();
     expect(screen.getByText("开机启动设置失败，请重试。")).toHaveAttribute("role", "status");
+  });
+
+  it("opens and focuses settings from the native tray event", () => {
+    vi.useFakeTimers();
+    mockUseUsageSnapshot.mockReturnValue(DUAL_WINDOW_SNAPSHOT);
+    render(<App />);
+
+    expect(eventMocks.listen).toHaveBeenCalledTimes(1);
+    expect(eventMocks.listen).toHaveBeenCalledWith("window://open-settings", expect.any(Function));
+    expect(screen.queryByRole("region", { name: "Appearance settings" })).not.toBeInTheDocument();
+
+    act(() => emitOpenSettings?.());
+
+    const settings = screen.getByRole("region", { name: "Appearance settings" });
+    expect(settings).toHaveFocus();
+    fireEvent.pointerLeave(screen.getByTestId("monitor-surface"));
+    act(() => vi.advanceTimersByTime(500));
+    act(() => emitOpenSettings?.());
+    act(() => vi.advanceTimersByTime(500));
+    expect(settings).toBeInTheDocument();
+  });
+
+  it("cleans up a listener that resolves after unmount", async () => {
+    mockUseUsageSnapshot.mockReturnValue(DUAL_WINDOW_SNAPSHOT);
+    let resolveListen: ((unlisten: () => void) => void) | undefined;
+    eventMocks.listen.mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveListen = resolve;
+      }),
+    );
+    const lateUnlisten = vi.fn();
+    const view = render(<App />);
+
+    view.unmount();
+    await act(async () => resolveListen?.(lateUnlisten));
+
+    expect(lateUnlisten).toHaveBeenCalledOnce();
   });
 });

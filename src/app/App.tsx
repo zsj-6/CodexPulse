@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Capsule } from "../components/Capsule";
 import { DetailCard } from "../components/DetailCard";
@@ -18,6 +19,8 @@ export default function App() {
   const snapshot = useUsageSnapshot();
   const { settings, updateAppearance, setAutostart, error } = useAppSettings();
   const [expanded, setExpanded] = useState(false);
+  const settingsSection = useRef<HTMLElement>(null);
+  const focusSettingsAfterExpand = useRef(false);
   const preferences = settings.appearance;
   const collapse = useCallback(() => setExpanded(false), []);
   const autoCollapse = useAutoCollapse({ delayMs: 1000, enabled: expanded, onCollapse: collapse });
@@ -45,6 +48,33 @@ export default function App() {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [autoCollapse.cancel, collapse]);
+
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void listen("window://open-settings", () => {
+      if (disposed) return;
+      autoCollapse.cancel();
+      focusSettingsAfterExpand.current = true;
+      setExpanded(true);
+    })
+      .then((removeListener) => {
+        if (disposed) removeListener();
+        else unlisten = removeListener;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [autoCollapse.cancel]);
+
+  useEffect(() => {
+    if (expanded && focusSettingsAfterExpand.current) {
+      focusSettingsAfterExpand.current = false;
+      settingsSection.current?.focus();
+    }
+  }, [expanded]);
 
   const onPointerLeave = () => {
     const active = document.activeElement;
@@ -86,7 +116,12 @@ export default function App() {
       />
       {expanded && snapshot ? <DetailCard snapshot={snapshot} /> : null}
       {expanded ? (
-        <section className="appearance-settings" aria-label="Appearance settings">
+        <section
+          ref={settingsSection}
+          className="appearance-settings"
+          aria-label="Appearance settings"
+          tabIndex={-1}
+        >
           <label>
             <span>Accent</span>
             <input
