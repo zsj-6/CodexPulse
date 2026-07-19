@@ -47,11 +47,8 @@ pub fn run() {
                     .map_err(|_| "settings state unavailable")?;
             app.manage(settings_state.clone());
 
-            if tauri::async_runtime::block_on(reconcile_autostart(app.handle(), &settings_state))
-                .is_err()
-            {
-                eprintln!("autostart reconciliation failed");
-            }
+            tauri::async_runtime::block_on(reconcile_autostart(app.handle(), &settings_state))
+                .map_err(|_| "autostart reconciliation unavailable")?;
 
             if show_main_window(app.handle()).is_err() {
                 eprintln!("main window startup restore failed");

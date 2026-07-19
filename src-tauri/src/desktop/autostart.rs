@@ -78,6 +78,17 @@ where
                 };
                 if rollback.is_err() {
                     eprintln!("autostart rollback failed");
+                    let system_truth = port.is_enabled().map_err(|_| AutostartError)?;
+                    let authoritative = state
+                        .apply_authoritative_autostart(system_truth)
+                        .await
+                        .map_err(|_| AutostartError)?;
+                    if !authoritative.persisted {
+                        eprintln!("autostart truth is pending disk repair");
+                    }
+                    if publish(authoritative.settings).await.is_err() {
+                        eprintln!("settings change event could not be published");
+                    }
                 }
             }
             Err(AutostartError)
@@ -95,10 +106,14 @@ pub async fn reconcile_autostart(
     if current.desktop.autostart == actual {
         return Ok(current);
     }
-    state
-        .update_autostart(actual)
+    let authoritative = state
+        .apply_authoritative_autostart(actual)
         .await
-        .map_err(|_| AutostartError)
+        .map_err(|_| AutostartError)?;
+    if !authoritative.persisted {
+        eprintln!("autostart startup repair pending");
+    }
+    Ok(authoritative.settings)
 }
 
 #[cfg(test)]
@@ -218,6 +233,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn startup_retry_persists_real_system_state_after_one_save_failure() {
+        let port = FakeAutostart::enabled();
+        let backend = Arc::new(MemorySettingsStore::default());
+        let state = SettingsState::new(backend.clone()).await.unwrap();
+        backend.fail_next_saves(1);
+
+        let settings = reconcile_autostart(&port, &state).await.unwrap();
+
+        assert!(settings.desktop.autostart);
+        assert_eq!(settings.revision, 1);
+        assert_eq!(state.get().await, settings);
+        assert_eq!(backend.save_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn startup_exposes_system_truth_in_memory_when_repair_still_fails() {
+        let port = FakeAutostart::enabled();
+        let backend = Arc::new(MemorySettingsStore::default());
+        let state = SettingsState::new(backend.clone()).await.unwrap();
+        backend.fail_saves();
+
+        let settings = reconcile_autostart(&port, &state).await.unwrap();
+
+        assert!(settings.desktop.autostart);
+        assert_eq!(settings.revision, 1);
+        assert_eq!(state.get().await, settings);
+        assert_eq!(backend.save_count(), 0);
+    }
+
+    #[tokio::test]
     async fn failed_store_save_reverses_successful_system_enable() {
         let port = FakeAutostart::default();
         let backend = Arc::new(MemorySettingsStore::default());
@@ -251,6 +296,86 @@ mod tests {
         assert_eq!(
             *port.calls.lock().unwrap(),
             vec!["is_enabled", "disable", "enable", "is_enabled"]
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_disable_compensation_publishes_enabled_system_truth() {
+        let port = FakeAutostart {
+            fail_disable: true,
+            ..FakeAutostart::default()
+        };
+        let backend = Arc::new(MemorySettingsStore::default());
+        let state = SettingsState::new(backend.clone()).await.unwrap();
+        backend.fail_saves();
+        let published = Arc::new(Mutex::new(Vec::new()));
+
+        let result = set_autostart_and_publish(&port, &state, true, {
+            let published = published.clone();
+            move |settings| async move {
+                published.lock().unwrap().push(settings.desktop.autostart);
+                Ok(())
+            }
+        })
+        .await;
+
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "autostart operation failed"
+        );
+        assert!(port.is_enabled().unwrap());
+        assert!(state.get().await.desktop.autostart);
+        assert_eq!(*published.lock().unwrap(), vec![true]);
+        assert_eq!(
+            *port.calls.lock().unwrap(),
+            vec![
+                "is_enabled",
+                "enable",
+                "disable",
+                "is_enabled",
+                "is_enabled"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_enable_compensation_publishes_disabled_system_truth() {
+        let port = FakeAutostart {
+            enabled: Mutex::new(true),
+            fail_enable: true,
+            ..FakeAutostart::default()
+        };
+        let backend = Arc::new(MemorySettingsStore::default());
+        let state = SettingsState::new(backend.clone()).await.unwrap();
+        state.update_autostart(true).await.unwrap();
+        backend.fail_saves();
+        let published = Arc::new(Mutex::new(Vec::new()));
+
+        let result = set_autostart_and_publish(&port, &state, false, {
+            let published = published.clone();
+            move |settings| async move {
+                published.lock().unwrap().push(settings.desktop.autostart);
+                Ok(())
+            }
+        })
+        .await;
+
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "autostart operation failed"
+        );
+        assert!(!port.is_enabled().unwrap());
+        assert!(!state.get().await.desktop.autostart);
+        assert_eq!(*published.lock().unwrap(), vec![false]);
+        assert_eq!(
+            *port.calls.lock().unwrap(),
+            vec![
+                "is_enabled",
+                "disable",
+                "enable",
+                "is_enabled",
+                "is_enabled"
+            ]
         );
     }
 

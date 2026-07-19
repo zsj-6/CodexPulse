@@ -33,7 +33,8 @@ export function useAppSettings(): {
   error: string | null;
 } {
   const [settings, setSettings] = useState(DEFAULT_SETTINGS);
-  const [error, setError] = useState<string | null>(null);
+  const [appearanceError, setAppearanceError] = useState<{ message: string; token: number } | null>(null);
+  const [autostartError, setAutostartError] = useState<{ message: string; token: number } | null>(null);
   const settingsRef = useRef(DEFAULT_SETTINGS);
   const acceptedNativeRevisionRef = useRef(-1);
   const draftAppearanceRef = useRef(DEFAULT_SETTINGS.appearance);
@@ -43,7 +44,8 @@ export function useAppSettings(): {
     scale: 0,
   });
   const nextUpdateTokenRef = useRef(0);
-  const latestUpdateTokenRef = useRef(0);
+  const latestAppearanceTokenRef = useRef(0);
+  const latestAutostartTokenRef = useRef(0);
   const mountedRef = useRef(false);
 
   const reconcileDraft = useCallback(() => {
@@ -112,7 +114,7 @@ export function useAppSettings(): {
   const updateAppearance = useCallback(async (patch: Partial<AppearancePreferences>) => {
     const token = nextUpdateTokenRef.current + 1;
     nextUpdateTokenRef.current = token;
-    latestUpdateTokenRef.current = token;
+    latestAppearanceTokenRef.current = token;
     if (patch.accent !== undefined) latestFieldTokenRef.current.accent = token;
     if (patch.scale !== undefined) latestFieldTokenRef.current.scale = token;
     pendingPatchesRef.current.set(token, patch);
@@ -127,29 +129,37 @@ export function useAppSettings(): {
       if (!mountedRef.current) return;
       applyIfNewer(updated);
       reconcileDraft();
-      if (token === latestUpdateTokenRef.current) setError(null);
+      if (token === latestAppearanceTokenRef.current) setAppearanceError(null);
     } catch {
       pendingPatchesRef.current.delete(token);
       if (!mountedRef.current) return;
       reconcileDraft();
-      if (token === latestUpdateTokenRef.current) setError(SETTINGS_ERROR);
+      if (token === latestAppearanceTokenRef.current) {
+        setAppearanceError({ message: SETTINGS_ERROR, token });
+      }
     }
   }, [applyIfNewer, reconcileDraft]);
 
   const setAutostart = useCallback(async (enabled: boolean) => {
     const token = nextUpdateTokenRef.current + 1;
     nextUpdateTokenRef.current = token;
-    latestUpdateTokenRef.current = token;
+    latestAutostartTokenRef.current = token;
     try {
       const updated = await invoke<AppSettings>("set_autostart", { enabled });
       if (!mountedRef.current) return;
       applyIfNewer(updated);
-      if (token === latestUpdateTokenRef.current) setError(null);
+      if (token === latestAutostartTokenRef.current) setAutostartError(null);
     } catch {
       if (!mountedRef.current) return;
-      if (token === latestUpdateTokenRef.current) setError(AUTOSTART_ERROR);
+      if (token === latestAutostartTokenRef.current) {
+        setAutostartError({ message: AUTOSTART_ERROR, token });
+      }
     }
   }, [applyIfNewer]);
+
+  const error = [appearanceError, autostartError]
+    .filter((candidate): candidate is { message: string; token: number } => candidate !== null)
+    .sort((left, right) => right.token - left.token)[0]?.message ?? null;
 
   return { settings, updateAppearance, setAutostart, error };
 }

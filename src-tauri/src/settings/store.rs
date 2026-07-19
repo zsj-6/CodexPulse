@@ -184,6 +184,11 @@ pub enum SettingsError {
     Revision,
 }
 
+pub(crate) struct AuthoritativeSettings {
+    pub settings: AppSettings,
+    pub persisted: bool,
+}
+
 pub trait SettingsStore: Send + Sync {
     fn load(&self) -> Result<Option<serde_json::Value>, SettingsError>;
     fn save(&self, settings: &AppSettings) -> Result<(), SettingsError>;
@@ -297,6 +302,45 @@ impl SettingsState {
 
     pub async fn update_autostart(&self, enabled: bool) -> Result<AppSettings, SettingsError> {
         self.mutate(|next| next.desktop.autostart = enabled).await
+    }
+
+    pub(crate) async fn apply_authoritative_autostart(
+        &self,
+        enabled: bool,
+    ) -> Result<AuthoritativeSettings, SettingsError> {
+        let mut current = self.current.write().await;
+        if current.desktop.autostart == enabled {
+            return Ok(AuthoritativeSettings {
+                settings: current.clone(),
+                persisted: true,
+            });
+        }
+
+        let mut next = current.clone();
+        next.desktop.autostart = enabled;
+        next.revision = current
+            .revision
+            .checked_add(1)
+            .ok_or(SettingsError::Revision)?;
+
+        if self.backend.save(&next).is_ok() {
+            *current = next.clone();
+            return Ok(AuthoritativeSettings {
+                settings: next,
+                persisted: true,
+            });
+        }
+
+        eprintln!("autostart settings persistence retry required");
+        let persisted = self.backend.save(&next).is_ok();
+        if !persisted {
+            eprintln!("autostart settings repair pending");
+        }
+        *current = next.clone();
+        Ok(AuthoritativeSettings {
+            settings: next,
+            persisted,
+        })
     }
 
     pub async fn migrate_legacy(

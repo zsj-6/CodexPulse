@@ -536,4 +536,66 @@ describe("useAppSettings", () => {
     expect(result.current.error).toBe("开机启动设置失败，请重试。");
     expect(result.current.error).not.toContain("registry");
   });
+
+  it("does not let a later appearance success suppress an autostart rejection", async () => {
+    const autostart = deferred<AppSettings>();
+    const appearance = deferred<AppSettings>();
+    listen.mockResolvedValue(vi.fn());
+    invoke.mockImplementation((command) => {
+      if (command === "get_settings") return Promise.resolve(NATIVE_SETTINGS);
+      if (command === "set_autostart") return autostart.promise;
+      if (command === "update_appearance") return appearance.promise;
+      throw new Error(`Unexpected command: ${command}`);
+    });
+    const { result } = renderHook(() => useAppSettings());
+    await waitFor(() => expect(result.current.settings).toEqual(NATIVE_SETTINGS));
+
+    let autostartRequest!: Promise<void>;
+    let appearanceRequest!: Promise<void>;
+    act(() => {
+      autostartRequest = result.current.setAutostart(true);
+      appearanceRequest = result.current.updateAppearance({ accent: "#FFFFFF" });
+    });
+    appearance.resolve({
+      ...NATIVE_SETTINGS,
+      revision: 3,
+      appearance: { ...NATIVE_SETTINGS.appearance, accent: "#FFFFFF" },
+    });
+    await act(() => appearanceRequest);
+    autostart.reject(new Error("private autostart failure"));
+    await act(() => autostartRequest);
+
+    expect(result.current.error).toBe("开机启动设置失败，请重试。");
+  });
+
+  it("does not let a later autostart success suppress an appearance rejection", async () => {
+    const appearance = deferred<AppSettings>();
+    const autostart = deferred<AppSettings>();
+    listen.mockResolvedValue(vi.fn());
+    invoke.mockImplementation((command) => {
+      if (command === "get_settings") return Promise.resolve(NATIVE_SETTINGS);
+      if (command === "update_appearance") return appearance.promise;
+      if (command === "set_autostart") return autostart.promise;
+      throw new Error(`Unexpected command: ${command}`);
+    });
+    const { result } = renderHook(() => useAppSettings());
+    await waitFor(() => expect(result.current.settings).toEqual(NATIVE_SETTINGS));
+
+    let appearanceRequest!: Promise<void>;
+    let autostartRequest!: Promise<void>;
+    act(() => {
+      appearanceRequest = result.current.updateAppearance({ accent: "#FFFFFF" });
+      autostartRequest = result.current.setAutostart(true);
+    });
+    autostart.resolve({
+      ...NATIVE_SETTINGS,
+      revision: 3,
+      desktop: { ...NATIVE_SETTINGS.desktop, autostart: true },
+    });
+    await act(() => autostartRequest);
+    appearance.reject(new Error("private appearance failure"));
+    await act(() => appearanceRequest);
+
+    expect(result.current.error).toBe("设置无法保存，请重试。");
+  });
 });
