@@ -1,0 +1,1 @@
+{"timestamp":"2026-07-19T00:00:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1200,"cached_input_tokens":200,"output_tokens":300,"reasoning_output_tokens":100,"total_tokens":1500}},"rate_limits":{"primary":{"used_percent":6.0,"window_minutes":10080,"resets_at":1784998189},"secondary":null}}}
