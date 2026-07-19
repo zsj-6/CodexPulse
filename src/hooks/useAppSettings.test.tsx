@@ -1,5 +1,6 @@
-import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
+import { act, cleanup, render, renderHook, waitFor } from "@testing-library/react";
 import type { Event, UnlistenFn } from "@tauri-apps/api/event";
+import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AppSettings } from "../model/settings";
 import { useAppSettings } from "./useAppSettings";
@@ -71,6 +72,30 @@ describe("useAppSettings", () => {
     getSettings.resolve({ ...DEFAULT_SETTINGS, revision: 1 });
 
     await waitFor(() => expect(result.current.settings).toEqual(NATIVE_SETTINGS));
+  });
+
+  it("accepts the first native revision zero and rejects later equal revisions", async () => {
+    const revisionZero = {
+      ...DEFAULT_SETTINGS,
+      revision: 0,
+      appearance: { accent: "#123456", scale: 1.25 },
+    };
+    listen.mockImplementation((_event, handler) => {
+      eventHandler = handler;
+      return Promise.resolve(vi.fn());
+    });
+    invoke.mockImplementation((command) => {
+      if (command === "get_settings") return Promise.resolve(revisionZero);
+      throw new Error(`Unexpected command: ${command}`);
+    });
+    const { result } = renderHook(() => useAppSettings());
+
+    await waitFor(() => expect(result.current.settings).toEqual(revisionZero));
+    act(() => eventHandler?.({
+      payload: { ...revisionZero, appearance: { accent: "#FFFFFF", scale: 1.5 } },
+    } as Event<AppSettings>));
+
+    expect(result.current.settings).toEqual(revisionZero);
   });
 
   it("migrates localStorage once and deletes it only after success", async () => {
@@ -222,6 +247,188 @@ describe("useAppSettings", () => {
 
     expect(result.current.settings).toEqual(newer);
     expect(result.current.error).toBeNull();
+  });
+
+  it("merges rapid field patches before either native update resolves", async () => {
+    const accentUpdate = deferred<AppSettings>();
+    const scaleUpdate = deferred<AppSettings>();
+    let updateCall = 0;
+    listen.mockResolvedValue(vi.fn());
+    invoke.mockImplementation((command) => {
+      if (command === "get_settings") return Promise.resolve(NATIVE_SETTINGS);
+      if (command === "update_appearance") {
+        updateCall += 1;
+        return updateCall === 1 ? accentUpdate.promise : scaleUpdate.promise;
+      }
+      throw new Error(`Unexpected command: ${command}`);
+    });
+    const { result } = renderHook(() => useAppSettings());
+    await waitFor(() => expect(result.current.settings).toEqual(NATIVE_SETTINGS));
+
+    let accentRequest!: Promise<void>;
+    let scaleRequest!: Promise<void>;
+    act(() => {
+      accentRequest = result.current.updateAppearance({ accent: "#FFFFFF" });
+      scaleRequest = result.current.updateAppearance({ scale: 1.5 });
+    });
+
+    expect(invoke).toHaveBeenNthCalledWith(2, "update_appearance", {
+      accent: "#FFFFFF",
+      scale: 1.25,
+    });
+    expect(invoke).toHaveBeenNthCalledWith(3, "update_appearance", {
+      accent: "#FFFFFF",
+      scale: 1.5,
+    });
+
+    scaleUpdate.resolve({
+      ...NATIVE_SETTINGS,
+      revision: 4,
+      appearance: { accent: "#FFFFFF", scale: 1.5 },
+    });
+    await act(() => scaleRequest);
+    accentUpdate.resolve({
+      ...NATIVE_SETTINGS,
+      revision: 3,
+      appearance: { accent: "#FFFFFF", scale: 1.25 },
+    });
+    await act(() => accentRequest);
+
+    expect(result.current.settings.appearance).toEqual({ accent: "#FFFFFF", scale: 1.5 });
+  });
+
+  it("does not let a stale success clear the latest update failure", async () => {
+    const first = deferred<AppSettings>();
+    const latest = deferred<AppSettings>();
+    let updateCall = 0;
+    listen.mockResolvedValue(vi.fn());
+    invoke.mockImplementation((command) => {
+      if (command === "get_settings") return Promise.resolve(NATIVE_SETTINGS);
+      if (command === "update_appearance") {
+        updateCall += 1;
+        return updateCall === 1 ? first.promise : latest.promise;
+      }
+      throw new Error(`Unexpected command: ${command}`);
+    });
+    const { result } = renderHook(() => useAppSettings());
+    await waitFor(() => expect(result.current.settings).toEqual(NATIVE_SETTINGS));
+
+    let firstRequest!: Promise<void>;
+    let latestRequest!: Promise<void>;
+    act(() => {
+      firstRequest = result.current.updateAppearance({ accent: "#FFFFFF" });
+      latestRequest = result.current.updateAppearance({ scale: 1.5 });
+    });
+    latest.reject(new Error("latest private failure"));
+    await act(() => latestRequest);
+    first.resolve({
+      ...NATIVE_SETTINGS,
+      revision: 3,
+      appearance: { accent: "#FFFFFF", scale: 1.25 },
+    });
+    await act(() => firstRequest);
+
+    expect(result.current.error).toBe("设置无法保存，请重试。");
+  });
+
+  it("does not let a stale failure replace the latest update success", async () => {
+    const first = deferred<AppSettings>();
+    const latest = deferred<AppSettings>();
+    let updateCall = 0;
+    listen.mockResolvedValue(vi.fn());
+    invoke.mockImplementation((command) => {
+      if (command === "get_settings") return Promise.resolve(NATIVE_SETTINGS);
+      if (command === "update_appearance") {
+        updateCall += 1;
+        return updateCall === 1 ? first.promise : latest.promise;
+      }
+      throw new Error(`Unexpected command: ${command}`);
+    });
+    const { result } = renderHook(() => useAppSettings());
+    await waitFor(() => expect(result.current.settings).toEqual(NATIVE_SETTINGS));
+
+    let firstRequest!: Promise<void>;
+    let latestRequest!: Promise<void>;
+    act(() => {
+      firstRequest = result.current.updateAppearance({ accent: "#FFFFFF" });
+      latestRequest = result.current.updateAppearance({ scale: 1.5 });
+    });
+    latest.resolve({
+      ...NATIVE_SETTINGS,
+      revision: 3,
+      appearance: { accent: "#FFFFFF", scale: 1.5 },
+    });
+    await act(() => latestRequest);
+    first.reject(new Error("stale private failure"));
+    await act(() => firstRequest);
+
+    expect(result.current.error).toBeNull();
+  });
+
+  it("ignores update completion after unmount", async () => {
+    const update = deferred<AppSettings>();
+    listen.mockResolvedValue(vi.fn());
+    invoke.mockImplementation((command) => {
+      if (command === "get_settings") return Promise.resolve(NATIVE_SETTINGS);
+      if (command === "update_appearance") return update.promise;
+      throw new Error(`Unexpected command: ${command}`);
+    });
+    const { result, unmount } = renderHook(() => useAppSettings());
+    await waitFor(() => expect(result.current.settings).toEqual(NATIVE_SETTINGS));
+    const request = result.current.updateAppearance({ accent: "#FFFFFF" });
+
+    unmount();
+    update.resolve({
+      ...NATIVE_SETTINGS,
+      revision: 3,
+      appearance: { accent: "#FFFFFF", scale: 1.25 },
+    });
+    await request;
+
+    expect(result.current.settings).toEqual(NATIVE_SETTINGS);
+    expect(result.current.error).toBeNull();
+  });
+
+  it("handles StrictMode effect replay with per-effect subscription cleanup and one migration", async () => {
+    localStorage.setItem(
+      "codex-pulse.appearance",
+      JSON.stringify({ accent: "#12abef", scale: 1.25 }),
+    );
+    const unlisteners = [vi.fn(), vi.fn()];
+    listen
+      .mockResolvedValueOnce(unlisteners[0])
+      .mockResolvedValueOnce(unlisteners[1]);
+    invoke.mockImplementation((command) => {
+      if (command === "get_settings") {
+        return Promise.resolve({
+          ...DEFAULT_SETTINGS,
+          migrations: { localStorageAppearance: false },
+        });
+      }
+      if (command === "migrate_legacy_appearance") {
+        return Promise.resolve({ ...NATIVE_SETTINGS, revision: 1 });
+      }
+      throw new Error(`Unexpected command: ${command}`);
+    });
+    function HookProbe() {
+      useAppSettings();
+      return null;
+    }
+
+    const { unmount } = render(<StrictMode><HookProbe /></StrictMode>);
+
+    await waitFor(() => expect(listen).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(unlisteners[0]).toHaveBeenCalledOnce());
+    await waitFor(() => expect(invoke).toHaveBeenCalledTimes(2));
+    expect(invoke).toHaveBeenCalledWith("get_settings");
+    expect(invoke).toHaveBeenCalledWith("migrate_legacy_appearance", {
+      accent: "#12ABEF",
+      scale: 1.25,
+    });
+    expect(localStorage.getItem("codex-pulse.appearance")).toBeNull();
+
+    unmount();
+    expect(unlisteners[1]).toHaveBeenCalledOnce();
   });
 
   it("unlistens when listener setup resolves after unmount", async () => {

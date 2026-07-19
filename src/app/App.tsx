@@ -95,7 +95,7 @@ export default function App() {
               value={preferences.accent}
               onChange={(event) => {
                 const accent = event.currentTarget.value.toUpperCase();
-                if (isValidAccent(accent)) void updateAppearance({ ...preferences, accent });
+                if (isValidAccent(accent)) void updateAppearance({ accent });
               }}
             />
           </label>
@@ -110,7 +110,7 @@ export default function App() {
               value={Math.round(preferences.scale * 100)}
               onChange={(event) => {
                 const scale = clampScale(Number(event.currentTarget.value) / 100);
-                void updateAppearance({ ...preferences, scale });
+                void updateAppearance({ scale });
               }}
             />
           </label>

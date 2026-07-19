@@ -27,20 +27,37 @@ function legacyAppearance(): { accent: string | null; scale: number | null } {
 
 export function useAppSettings(): {
   settings: AppSettings;
-  updateAppearance: (appearance: AppearancePreferences) => Promise<void>;
+  updateAppearance: (patch: Partial<AppearancePreferences>) => Promise<void>;
   error: string | null;
 } {
   const [settings, setSettings] = useState(DEFAULT_SETTINGS);
   const [error, setError] = useState<string | null>(null);
   const settingsRef = useRef(DEFAULT_SETTINGS);
+  const acceptedNativeRevisionRef = useRef(-1);
+  const draftAppearanceRef = useRef(DEFAULT_SETTINGS.appearance);
+  const pendingPatchesRef = useRef(new Map<number, Partial<AppearancePreferences>>());
+  const nextUpdateTokenRef = useRef(0);
+  const latestUpdateTokenRef = useRef(0);
+  const mountedRef = useRef(false);
 
-  const applyIfNewer = useCallback((candidate: AppSettings) => {
-    if (candidate.revision <= settingsRef.current.revision) return;
-    settingsRef.current = candidate;
-    setSettings(candidate);
+  const reconcileDraft = useCallback(() => {
+    let draft = { ...settingsRef.current.appearance };
+    for (const patch of pendingPatchesRef.current.values()) {
+      draft = { ...draft, ...patch };
+    }
+    draftAppearanceRef.current = draft;
   }, []);
 
+  const applyIfNewer = useCallback((candidate: AppSettings) => {
+    if (candidate.revision <= acceptedNativeRevisionRef.current) return;
+    acceptedNativeRevisionRef.current = candidate.revision;
+    settingsRef.current = candidate;
+    reconcileDraft();
+    setSettings(candidate);
+  }, [reconcileDraft]);
+
   useEffect(() => {
+    mountedRef.current = true;
     let disposed = false;
     let unlisten: (() => void) | undefined;
 
@@ -76,22 +93,35 @@ export function useAppSettings(): {
 
     return () => {
       disposed = true;
+      mountedRef.current = false;
       unlisten?.();
     };
   }, [applyIfNewer]);
 
-  const updateAppearance = useCallback(async (appearance: AppearancePreferences) => {
+  const updateAppearance = useCallback(async (patch: Partial<AppearancePreferences>) => {
+    const token = nextUpdateTokenRef.current + 1;
+    nextUpdateTokenRef.current = token;
+    latestUpdateTokenRef.current = token;
+    pendingPatchesRef.current.set(token, patch);
+    draftAppearanceRef.current = { ...draftAppearanceRef.current, ...patch };
+    const requested = draftAppearanceRef.current;
     try {
       const updated = await invoke<AppSettings>("update_appearance", {
-        accent: appearance.accent,
-        scale: appearance.scale,
+        accent: requested.accent,
+        scale: requested.scale,
       });
+      pendingPatchesRef.current.delete(token);
+      if (!mountedRef.current) return;
       applyIfNewer(updated);
-      setError(null);
+      reconcileDraft();
+      if (token === latestUpdateTokenRef.current) setError(null);
     } catch {
-      setError(SETTINGS_ERROR);
+      pendingPatchesRef.current.delete(token);
+      if (!mountedRef.current) return;
+      reconcileDraft();
+      if (token === latestUpdateTokenRef.current) setError(SETTINGS_ERROR);
     }
-  }, [applyIfNewer]);
+  }, [applyIfNewer, reconcileDraft]);
 
   return { settings, updateAppearance, error };
 }

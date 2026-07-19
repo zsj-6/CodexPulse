@@ -147,8 +147,8 @@ describe("App", () => {
     fireEvent.change(screen.getByLabelText("Interface scale"), { target: { value: "125" } });
     expect(document.documentElement.style.getPropertyValue("--accent")).toBe("#818CF8");
     expect(document.documentElement.style.getPropertyValue("--ui-scale")).toBe("1");
-    expect(updateAppearance).toHaveBeenNthCalledWith(1, { accent: "#12ABEF", scale: 1 });
-    expect(updateAppearance).toHaveBeenNthCalledWith(2, { accent: "#818CF8", scale: 1.25 });
+    expect(updateAppearance).toHaveBeenNthCalledWith(1, { accent: "#12ABEF" });
+    expect(updateAppearance).toHaveBeenNthCalledWith(2, { scale: 1.25 });
     expect(localStorage.getItem("codex-pulse.appearance")).toBeNull();
   });
 
