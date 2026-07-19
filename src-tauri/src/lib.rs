@@ -1,8 +1,10 @@
 pub mod commands;
+pub mod desktop;
 pub mod settings;
 pub mod usage;
 
 use commands::get_usage_snapshot;
+use desktop::window::{show_main_window, start_position_persistence, DesktopState};
 use settings::{
     commands::{get_settings, migrate_legacy_appearance, update_appearance},
     SettingsState, TauriSettingsStore,
@@ -18,7 +20,7 @@ use usage::{
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let usage_state = UsageState::default();
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_store::Builder::default().build())
         .manage(usage_state.clone())
         .invoke_handler(tauri::generate_handler![
@@ -37,7 +39,19 @@ pub fn run() {
             let settings_state =
                 tauri::async_runtime::block_on(SettingsState::new(backend.clone()))
                     .map_err(|_| "settings state unavailable")?;
-            app.manage(settings_state);
+            app.manage(settings_state.clone());
+
+            if show_main_window(app.handle()).is_err() {
+                eprintln!("main window startup restore failed");
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.show();
+                }
+            }
+            if let Some(window) = app.get_webview_window("main") {
+                app.manage(start_position_persistence(window, settings_state));
+            } else {
+                eprintln!("window position persistence unavailable");
+            }
 
             let sessions = app
                 .path()
@@ -52,6 +66,14 @@ pub fn run() {
             }
             Ok(())
         })
-        .run(tauri::generate_context!())
+        .build(tauri::generate_context!())
         .expect("error while running tauri application");
+
+    app.run(|app, event| {
+        if matches!(event, tauri::RunEvent::ExitRequested { .. }) {
+            if let Some(desktop) = app.try_state::<DesktopState<tauri::Wry>>() {
+                tauri::async_runtime::block_on(desktop.flush_latest());
+            }
+        }
+    });
 }

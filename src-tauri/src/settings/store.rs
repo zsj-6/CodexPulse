@@ -90,6 +90,26 @@ mod tests {
         assert_eq!(backend.save_count(), 1);
     }
 
+    #[tokio::test]
+    async fn window_position_uses_the_same_transactional_write_path() {
+        let backend = Arc::new(MemorySettingsStore::default());
+        let state = SettingsState::new(backend.clone()).await.unwrap();
+        let position = crate::settings::SavedWindowPosition {
+            monitor_name: "DISPLAY2".to_owned(),
+            x: 120.0,
+            y: 48.0,
+        };
+
+        let updated = state
+            .update_window_position(position.clone())
+            .await
+            .unwrap();
+
+        assert_eq!(updated.revision, 1);
+        assert_eq!(updated.desktop.window_position, Some(position));
+        assert_eq!(backend.save_count(), 1);
+    }
+
     #[test]
     fn adapter_repairs_cached_and_disk_value_after_initial_save_failure() {
         let previous = Some(serde_json::json!({ "revision": 7 }));
@@ -150,7 +170,7 @@ use tauri_plugin_store::Store;
 use thiserror::Error;
 use tokio::sync::{Mutex, MutexGuard, RwLock};
 
-use super::model::{sanitize_accent, sanitize_scale, AppSettings};
+use super::model::{sanitize_accent, sanitize_scale, AppSettings, SavedWindowPosition};
 
 const SETTINGS_KEY: &str = "settings";
 
@@ -265,6 +285,14 @@ impl SettingsState {
             next.appearance.sanitize();
         })
         .await
+    }
+
+    pub async fn update_window_position(
+        &self,
+        position: SavedWindowPosition,
+    ) -> Result<AppSettings, SettingsError> {
+        self.mutate(|next| next.desktop.window_position = Some(position))
+            .await
     }
 
     pub async fn migrate_legacy(

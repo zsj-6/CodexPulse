@@ -1,10 +1,8 @@
 import { clampScale } from "../app/preferences";
-import { LogicalSize, PhysicalPosition } from "@tauri-apps/api/dpi";
-import { currentMonitor, getCurrentWindow } from "@tauri-apps/api/window";
+import { LogicalSize } from "@tauri-apps/api/dpi";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 
-interface Point { x: number; y: number }
 interface Size { width: number; height: number }
-interface WorkArea { position: Point; size: Size }
 type ResizeOperation = (expanded: boolean, scale: number) => Promise<void>;
 
 const COMPACT_SIZE: Size = { width: 228, height: 34 };
@@ -16,15 +14,6 @@ export function windowLogicalSize(expanded: boolean, scale: number): Size {
   return {
     width: Math.round(base.width * safeScale),
     height: Math.round(base.height * safeScale),
-  };
-}
-
-export function clampWindowPosition(position: Point, size: Size, workArea: WorkArea): Point {
-  const maxX = Math.max(workArea.position.x, workArea.position.x + workArea.size.width - size.width);
-  const maxY = Math.max(workArea.position.y, workArea.position.y + workArea.size.height - size.height);
-  return {
-    x: Math.min(maxX, Math.max(workArea.position.x, position.x)),
-    y: Math.min(maxY, Math.max(workArea.position.y, position.y)),
   };
 }
 
@@ -49,15 +38,7 @@ async function applyNativeWindowSize(expanded: boolean, scale: number): Promise<
     const appWindow = getCurrentWindow();
     const size = windowLogicalSize(expanded, scale);
     const logicalSize = new LogicalSize(size.width, size.height);
-    const [position, monitor] = await Promise.all([appWindow.outerPosition(), currentMonitor()]);
     await appWindow.setSize(logicalSize);
-    if (monitor) {
-      const physicalSize = logicalSize.toPhysical(monitor.scaleFactor);
-      const clamped = clampWindowPosition(position, physicalSize, monitor.workArea);
-      if (clamped.x !== position.x || clamped.y !== position.y) {
-        await appWindow.setPosition(new PhysicalPosition(clamped.x, clamped.y));
-      }
-    }
   } catch {
     // Window API availability varies by host; keep failures non-sensitive and non-fatal.
   }
