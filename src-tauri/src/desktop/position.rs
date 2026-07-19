@@ -77,16 +77,11 @@ pub fn restore_physical_position(
     saved: &SavedWindowPosition,
     monitors: &[MonitorGeometry],
     window_size: PhysicalSize,
-) -> PhysicalPoint {
+) -> Option<PhysicalPoint> {
     let named = monitors
         .iter()
         .find(|monitor| monitor.name == saved.monitor_name);
-    let target = named
-        .or_else(|| monitors.iter().find(|monitor| monitor.primary))
-        .or_else(|| monitors.first());
-    let Some(target) = target else {
-        return point(0, 0);
-    };
+    let target = named.or_else(|| monitors.iter().find(|monitor| monitor.primary))?;
     let scale = safe_scale(target.scale_factor);
     let desired = if named.is_some() {
         point(
@@ -100,7 +95,7 @@ pub fn restore_physical_position(
             target.work_area.y + margin,
         )
     };
-    clamp_to_work_area(desired, window_size, target.work_area)
+    Some(clamp_to_work_area(desired, window_size, target.work_area))
 }
 
 fn safe_scale(scale_factor: f64) -> f64 {
@@ -144,7 +139,7 @@ mod tests {
 
         assert_eq!(
             restore_physical_position(&saved, &[monitor], size(342, 51)),
-            point(2070, 60)
+            Some(point(2070, 60))
         );
     }
 
@@ -159,7 +154,7 @@ mod tests {
 
         assert_eq!(
             restore_physical_position(&saved, &[primary], size(285, 43)),
-            point(1615, 20)
+            Some(point(1615, 20))
         );
     }
 
@@ -188,7 +183,22 @@ mod tests {
 
         assert_eq!(
             restore_physical_position(&saved, &[monitor], size(450, 570)),
-            point(3390, 40)
+            Some(point(3390, 40))
+        );
+    }
+
+    #[test]
+    fn missing_named_monitor_without_a_primary_keeps_the_tauri_default_position() {
+        let saved = SavedWindowPosition {
+            monitor_name: "REMOVED".into(),
+            x: 10.0,
+            y: 10.0,
+        };
+        let available = monitor("DISPLAY2", 1.0, rect(1920, 0, 1920, 1080), false);
+
+        assert_eq!(
+            restore_physical_position(&saved, &[available], size(228, 34)),
+            None
         );
     }
 }

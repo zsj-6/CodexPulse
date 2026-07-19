@@ -1,7 +1,10 @@
 use std::{future::Future, sync::Mutex, time::Duration};
 
 use tauri::{AppHandle, Manager, Monitor, Runtime, WebviewWindow, WindowEvent};
-use tokio::sync::mpsc;
+use tokio::{
+    sync::watch,
+    time::{sleep_until, Instant},
+};
 
 use crate::settings::{SavedWindowPosition, SettingsState};
 
@@ -12,28 +15,24 @@ use super::position::{
 
 const MOVE_DEBOUNCE: Duration = Duration::from_millis(300);
 
-async fn run_move_debounce<F, Fut>(mut receiver: mpsc::Receiver<()>, mut persist: F)
+async fn run_move_debounce<F, Fut>(mut receiver: watch::Receiver<Option<Instant>>, mut persist: F)
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = ()>,
 {
-    while receiver.recv().await.is_some() {
+    while receiver.changed().await.is_ok() {
+        let Some(mut latest_signal) = *receiver.borrow_and_update() else {
+            continue;
+        };
         loop {
-            let delay = tokio::time::sleep(MOVE_DEBOUNCE);
-            tokio::pin!(delay);
-            match tokio::select! {
-                signal = receiver.recv() => signal,
-                _ = &mut delay => {
-                    persist().await;
-                    break;
-                }
-            } {
-                Some(()) => continue,
-                None => {
-                    persist().await;
-                    return;
-                }
+            sleep_until(latest_signal + MOVE_DEBOUNCE).await;
+            let observed = *receiver.borrow_and_update();
+            if let Some(newer_signal) = observed.filter(|value| *value > latest_signal) {
+                latest_signal = newer_signal;
+                continue;
             }
+            persist().await;
+            break;
         }
     }
 }
@@ -41,7 +40,7 @@ where
 pub struct DesktopState<R: Runtime> {
     window: WebviewWindow<R>,
     settings: SettingsState,
-    move_signal: mpsc::Sender<()>,
+    move_signal: watch::Sender<Option<Instant>>,
     task: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
 }
 
@@ -51,7 +50,7 @@ impl<R: Runtime> DesktopState<R> {
     }
 
     pub fn signal_revalidation(&self) {
-        let _ = self.move_signal.try_send(());
+        self.move_signal.send_replace(Some(Instant::now()));
     }
 }
 
@@ -69,11 +68,11 @@ pub fn start_position_persistence<R: Runtime>(
     window: WebviewWindow<R>,
     settings: SettingsState,
 ) -> DesktopState<R> {
-    let (move_signal, receiver) = mpsc::channel(1);
+    let (move_signal, receiver) = watch::channel(None);
     let listener_signal = move_signal.clone();
     window.on_window_event(move |event| {
         if matches!(event, WindowEvent::Moved(_) | WindowEvent::Resized(_)) {
-            let _ = listener_signal.try_send(());
+            listener_signal.send_replace(Some(Instant::now()));
         }
     });
 
@@ -114,7 +113,9 @@ pub fn show_main_window<R: Runtime>(app: &AppHandle<R>) -> Result<(), &'static s
                 &monitors,
                 size(window_size.width, window_size.height),
             );
-            let _ = window.set_position(tauri::PhysicalPosition::new(restored.x, restored.y));
+            if let Some(restored) = restored {
+                let _ = window.set_position(tauri::PhysicalPosition::new(restored.x, restored.y));
+            }
         }
     }
 
@@ -155,7 +156,8 @@ async fn persist_current_position_inner<R: Runtime>(
         &saved,
         std::slice::from_ref(&geometry),
         size(window_size.width, window_size.height),
-    );
+    )
+    .ok_or(())?;
     if clamped
         != (PhysicalPoint {
             x: position.x,
@@ -220,13 +222,13 @@ mod tests {
         Arc,
     };
 
-    use tokio::sync::mpsc;
+    use tokio::{sync::watch, time::Instant};
 
     use super::*;
 
-    #[tokio::test]
-    async fn rapid_move_signals_coalesce_and_debounce_from_the_latest_signal() {
-        let (sender, receiver) = mpsc::channel(1);
+    #[tokio::test(start_paused = true)]
+    async fn signal_ready_at_old_deadline_waits_three_hundred_ms_from_latest_signal() {
+        let (sender, receiver) = watch::channel(None::<Instant>);
         let queries = Arc::new(AtomicUsize::new(0));
         let task_queries = queries.clone();
         let task = tokio::spawn(run_move_debounce(receiver, move || {
@@ -234,13 +236,16 @@ mod tests {
             async {}
         }));
 
-        sender.try_send(()).unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        sender.try_send(()).unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        sender.send_replace(Some(Instant::now()));
+        tokio::task::yield_now().await;
+        tokio::time::advance(std::time::Duration::from_millis(299)).await;
+        sender.send_replace(Some(Instant::now()));
+        tokio::time::advance(std::time::Duration::from_millis(1)).await;
+        tokio::task::yield_now().await;
         assert_eq!(queries.load(Ordering::SeqCst), 0);
 
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        tokio::time::advance(std::time::Duration::from_millis(299)).await;
+        tokio::task::yield_now().await;
         assert_eq!(queries.load(Ordering::SeqCst), 1);
 
         drop(sender);
