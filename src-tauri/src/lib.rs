@@ -4,7 +4,7 @@ pub mod settings;
 pub mod usage;
 
 use commands::get_usage_snapshot;
-use desktop::autostart::reconcile_autostart;
+use desktop::autostart::{reconcile_autostart_startup, StartupAutostartOutcome};
 #[cfg(desktop)]
 use desktop::tray::setup_tray;
 use desktop::window::{show_main_window, start_position_persistence, DesktopState};
@@ -49,8 +49,14 @@ pub fn run() {
                     .map_err(|_| "settings state unavailable")?;
             app.manage(settings_state.clone());
 
-            tauri::async_runtime::block_on(reconcile_autostart(app.handle(), &settings_state))
-                .map_err(|_| "autostart reconciliation unavailable")?;
+            if let StartupAutostartOutcome::Unavailable { diagnostic } =
+                tauri::async_runtime::block_on(reconcile_autostart_startup(
+                    app.handle(),
+                    &settings_state,
+                ))
+            {
+                eprintln!("{diagnostic}");
+            }
 
             #[cfg(desktop)]
             {

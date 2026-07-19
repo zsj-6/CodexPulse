@@ -46,6 +46,7 @@ export function useAppSettings(): {
   });
   const nextUpdateTokenRef = useRef(0);
   const latestAppearanceTokenRef = useRef(0);
+  const appearanceQueueRef = useRef<Promise<void>>(Promise.resolve());
   const latestAutostartTokenRef = useRef(0);
   const trayAutostartFailureRef = useRef<{ token: number; autostart: boolean } | null>(null);
   const mountedRef = useRef(false);
@@ -145,7 +146,7 @@ export function useAppSettings(): {
     };
   }, [applyIfNewer, reportNativeAutostartFailure]);
 
-  const updateAppearance = useCallback(async (patch: Partial<AppearancePreferences>) => {
+  const updateAppearance = useCallback((patch: Partial<AppearancePreferences>): Promise<void> => {
     const token = nextUpdateTokenRef.current + 1;
     nextUpdateTokenRef.current = token;
     latestAppearanceTokenRef.current = token;
@@ -153,25 +154,30 @@ export function useAppSettings(): {
     if (patch.scale !== undefined) latestFieldTokenRef.current.scale = token;
     pendingPatchesRef.current.set(token, patch);
     draftAppearanceRef.current = { ...draftAppearanceRef.current, ...patch };
-    const requested = draftAppearanceRef.current;
-    try {
-      const updated = await invoke<AppSettings>("update_appearance", {
-        accent: requested.accent,
-        scale: requested.scale,
-      });
-      pendingPatchesRef.current.delete(token);
-      if (!mountedRef.current) return;
-      applyIfNewer(updated);
-      reconcileDraft();
-      if (token === latestAppearanceTokenRef.current) setAppearanceError(null);
-    } catch {
-      pendingPatchesRef.current.delete(token);
-      if (!mountedRef.current) return;
-      reconcileDraft();
-      if (token === latestAppearanceTokenRef.current) {
-        setAppearanceError({ message: SETTINGS_ERROR, token });
+    const run = async () => {
+      const requested = { ...draftAppearanceRef.current };
+      try {
+        const updated = await invoke<AppSettings>("update_appearance", {
+          accent: requested.accent,
+          scale: requested.scale,
+        });
+        pendingPatchesRef.current.delete(token);
+        if (!mountedRef.current) return;
+        applyIfNewer(updated);
+        reconcileDraft();
+        if (token === latestAppearanceTokenRef.current) setAppearanceError(null);
+      } catch {
+        pendingPatchesRef.current.delete(token);
+        if (!mountedRef.current) return;
+        reconcileDraft();
+        if (token === latestAppearanceTokenRef.current) {
+          setAppearanceError({ message: SETTINGS_ERROR, token });
+        }
       }
-    }
+    };
+    const operation = appearanceQueueRef.current.then(run, run);
+    appearanceQueueRef.current = operation.then(() => undefined, () => undefined);
+    return operation;
   }, [applyIfNewer, reconcileDraft]);
 
   const setAutostart = useCallback(async (enabled: boolean) => {
