@@ -37,11 +37,14 @@ export default function App() {
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") collapse();
+      if (event.key === "Escape") {
+        autoCollapse.cancel();
+        collapse();
+      }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [collapse]);
+  }, [autoCollapse.cancel, collapse]);
 
   const onPointerLeave = () => {
     const active = document.activeElement;

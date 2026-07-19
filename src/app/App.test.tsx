@@ -67,6 +67,19 @@ describe("App", () => {
     expect(screen.queryByRole("complementary", { name: "Codex 额度详情" })).not.toBeInTheDocument();
   });
 
+  it("cancels the old leave deadline when Escape closes and the capsule reopens", () => {
+    vi.useFakeTimers();
+    mockUseUsageSnapshot.mockReturnValue(DUAL_WINDOW_SNAPSHOT);
+    render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: "展开额度详情" }));
+    fireEvent.pointerLeave(screen.getByTestId("monitor-surface"));
+    act(() => vi.advanceTimersByTime(500));
+    fireEvent.keyDown(window, { key: "Escape" });
+    fireEvent.click(screen.getByRole("button", { name: "展开额度详情" }));
+    act(() => vi.advanceTimersByTime(500));
+    expect(screen.getByRole("complementary", { name: "Codex 额度详情" })).toBeInTheDocument();
+  });
+
   it("collapses exactly one second after leaving the expanded surface", () => {
     vi.useFakeTimers();
     mockUseUsageSnapshot.mockReturnValue(DUAL_WINDOW_SNAPSHOT);

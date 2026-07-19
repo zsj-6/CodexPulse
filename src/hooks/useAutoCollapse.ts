@@ -24,7 +24,16 @@ export function useAutoCollapse({ delayMs, enabled, onCollapse }: Options) {
     }
   }, [cancel, delayMs, enabled, onCollapse]);
 
+  useEffect(() => {
+    if (!enabled) cancel();
+  }, [cancel, enabled]);
+
   useEffect(() => cancel, [cancel]);
 
-  return { onPointerEnter: cancel, onPointerLeave, onFocusCapture: cancel };
+  return {
+    cancel,
+    onPointerEnter: cancel,
+    onPointerLeave,
+    onFocusCapture: cancel,
+  };
 }

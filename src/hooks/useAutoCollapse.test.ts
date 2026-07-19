@@ -45,6 +45,19 @@ describe("useAutoCollapse", () => {
     expect(onCollapse).not.toHaveBeenCalled();
   });
 
+  it("cancels a pending collapse when disabled", () => {
+    vi.useFakeTimers();
+    const onCollapse = vi.fn();
+    const { result, rerender } = renderHook(
+      ({ enabled }) => useAutoCollapse({ delayMs: 1000, enabled, onCollapse }),
+      { initialProps: { enabled: true } },
+    );
+    act(() => result.current.onPointerLeave());
+    rerender({ enabled: false });
+    act(() => vi.advanceTimersByTime(1000));
+    expect(onCollapse).not.toHaveBeenCalled();
+  });
+
   it("clears a pending collapse when unmounted", () => {
     vi.useFakeTimers();
     const onCollapse = vi.fn();
