@@ -1,4 +1,4 @@
-import { cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { UsageSnapshot } from "../model/usage";
@@ -19,8 +19,15 @@ const DUAL_WINDOW_SNAPSHOT: UsageSnapshot = {
 };
 
 describe("App", () => {
-  beforeEach(() => mockUseUsageSnapshot.mockReset());
-  afterEach(cleanup);
+  beforeEach(() => {
+    localStorage.clear();
+    mockUseUsageSnapshot.mockReset();
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+  });
 
   it("shows the constrained window in the capsule and all windows when expanded", async () => {
     mockUseUsageSnapshot.mockReturnValue(DUAL_WINDOW_SNAPSHOT);
@@ -49,5 +56,48 @@ describe("App", () => {
     render(<App />);
     expect(screen.getByText("等待 Codex 用量数据")).toBeInTheDocument();
     expect(screen.queryByText("0%")).not.toBeInTheDocument();
+  });
+
+  it("collapses with Escape", () => {
+    mockUseUsageSnapshot.mockReturnValue(DUAL_WINDOW_SNAPSHOT);
+    render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: "展开额度详情" }));
+    expect(screen.getByRole("complementary", { name: "Codex 额度详情" })).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("complementary", { name: "Codex 额度详情" })).not.toBeInTheDocument();
+  });
+
+  it("collapses exactly one second after leaving the expanded surface", () => {
+    vi.useFakeTimers();
+    mockUseUsageSnapshot.mockReturnValue(DUAL_WINDOW_SNAPSHOT);
+    render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: "展开额度详情" }));
+    fireEvent.pointerLeave(screen.getByTestId("monitor-surface"));
+    act(() => vi.advanceTimersByTime(999));
+    expect(screen.getByRole("complementary", { name: "Codex 额度详情" })).toBeInTheDocument();
+    act(() => vi.advanceTimersByTime(1));
+    expect(screen.queryByRole("complementary", { name: "Codex 额度详情" })).not.toBeInTheDocument();
+  });
+
+  it("keeps the expanded surface open when focus moves inside", () => {
+    vi.useFakeTimers();
+    mockUseUsageSnapshot.mockReturnValue(DUAL_WINDOW_SNAPSHOT);
+    render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: "展开额度详情" }));
+    fireEvent.pointerLeave(screen.getByTestId("monitor-surface"));
+    fireEvent.focus(screen.getByLabelText("Interface scale"));
+    act(() => vi.advanceTimersByTime(1000));
+    expect(screen.getByRole("complementary", { name: "Codex 额度详情" })).toBeInTheDocument();
+  });
+
+  it("validates and persists accent and scale controls", () => {
+    mockUseUsageSnapshot.mockReturnValue(DUAL_WINDOW_SNAPSHOT);
+    render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: "展开额度详情" }));
+    fireEvent.change(screen.getByLabelText("Accent color"), { target: { value: "#12ABEF" } });
+    fireEvent.change(screen.getByLabelText("Interface scale"), { target: { value: "125" } });
+    expect(document.documentElement.style.getPropertyValue("--accent")).toBe("#12ABEF");
+    expect(document.documentElement.style.getPropertyValue("--ui-scale")).toBe("1.25");
+    expect(JSON.parse(localStorage.getItem("codex-pulse.appearance") ?? "{}")).toEqual({ accent: "#12ABEF", scale: 1.25 });
   });
 });

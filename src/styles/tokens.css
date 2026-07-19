@@ -1,0 +1,10 @@
+:root {
+  --ui-scale: 1;
+  --accent: #818cf8;
+  --surface: #818cf8;
+  --text: #000000;
+  --panel: #171a19;
+  --panel-raised: #202422;
+  --muted: #929a95;
+  --line: #3b403d;
+}

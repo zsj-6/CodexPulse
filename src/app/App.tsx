@@ -1,25 +1,103 @@
-import { useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { Capsule } from "../components/Capsule";
 import { DetailCard } from "../components/DetailCard";
+import { useAutoCollapse } from "../hooks/useAutoCollapse";
 import { useUsageSnapshot } from "../hooks/useUsageSnapshot";
+import { resizeCapsuleWindow } from "../hooks/windowSizing";
 import { selectConstrainedWindow } from "../model/usage";
+import {
+  clampScale,
+  contrastForeground,
+  isValidAccent,
+  loadPreferences,
+  savePreferences,
+} from "./preferences";
 import "./App.css";
 
 export default function App() {
   const snapshot = useUsageSnapshot();
   const [expanded, setExpanded] = useState(false);
-  const constrainedWindow = snapshot
-    ? selectConstrainedWindow(snapshot.windows)
-    : undefined;
+  const [preferences, setPreferences] = useState(loadPreferences);
+  const collapse = useCallback(() => setExpanded(false), []);
+  const autoCollapse = useAutoCollapse({ delayMs: 1000, enabled: expanded, onCollapse: collapse });
+  const constrainedWindow = snapshot ? selectConstrainedWindow(snapshot.windows) : undefined;
+
+  useEffect(() => {
+    const root = document.documentElement;
+    root.style.setProperty("--ui-scale", String(preferences.scale));
+    root.style.setProperty("--accent", preferences.accent);
+    root.style.setProperty("--surface", preferences.accent);
+    root.style.setProperty("--text", contrastForeground(preferences.accent));
+    savePreferences(preferences);
+  }, [preferences]);
+
+  useEffect(() => {
+    void resizeCapsuleWindow(expanded, preferences.scale);
+  }, [expanded, preferences.scale]);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") collapse();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [collapse]);
+
+  const onPointerLeave = () => {
+    const active = document.activeElement;
+    const surface = document.querySelector("[data-testid='monitor-surface']");
+    if (active instanceof HTMLElement && surface?.contains(active)) {
+      autoCollapse.onFocusCapture();
+      return;
+    }
+    autoCollapse.onPointerLeave();
+  };
 
   return (
-    <main className="monitor">
+    <main
+      className={`monitor${expanded ? " monitor--expanded" : ""}`}
+      data-testid="monitor-surface"
+      onPointerEnter={autoCollapse.onPointerEnter}
+      onPointerLeave={onPointerLeave}
+      onFocusCapture={autoCollapse.onFocusCapture}
+    >
       <Capsule
         window={constrainedWindow}
         expanded={expanded}
         onToggle={() => setExpanded((value) => !value)}
       />
       {expanded && snapshot ? <DetailCard snapshot={snapshot} /> : null}
+      {expanded ? (
+        <section className="appearance-settings" aria-label="Appearance settings">
+          <label>
+            <span>Accent</span>
+            <input
+              aria-label="Accent color"
+              type="color"
+              value={preferences.accent}
+              onChange={(event) => {
+                const accent = event.currentTarget.value.toUpperCase();
+                if (isValidAccent(accent)) setPreferences((value) => ({ ...value, accent }));
+              }}
+            />
+          </label>
+          <label className="scale-control">
+            <span>Scale <output>{Math.round(preferences.scale * 100)}%</output></span>
+            <input
+              aria-label="Interface scale"
+              type="range"
+              min="75"
+              max="150"
+              step="5"
+              value={Math.round(preferences.scale * 100)}
+              onChange={(event) => {
+                const scale = clampScale(Number(event.currentTarget.value) / 100);
+                setPreferences((value) => ({ ...value, scale }));
+              }}
+            />
+          </label>
+        </section>
+      ) : null}
     </main>
   );
 }
