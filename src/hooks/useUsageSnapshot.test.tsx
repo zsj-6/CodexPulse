@@ -24,6 +24,104 @@ const snapshot: UsageSnapshot = {
 describe("useUsageSnapshot", () => {
   beforeEach(() => vi.clearAllMocks());
 
+  it("keeps a newer event snapshot when the initial invoke resolves late", async () => {
+    let finishInvoke: ((value: UsageSnapshot | null) => void) | undefined;
+    let emit: ((event: { payload: UsageSnapshot }) => void) | undefined;
+    vi.mocked(invoke).mockReturnValue(
+      new Promise((resolve) => {
+        finishInvoke = resolve;
+      }),
+    );
+    vi.mocked(listen).mockImplementation(async (_event, handler) => {
+      emit = handler as (event: { payload: UsageSnapshot }) => void;
+      return () => {};
+    });
+
+    const { result } = renderHook(() => useUsageSnapshot());
+    const newer = { ...snapshot, observedAt: 84 };
+
+    await waitFor(() => expect(emit).toBeDefined());
+    act(() => emit?.({ payload: newer }));
+    expect(result.current).toBe(newer);
+
+    await act(async () => finishInvoke?.(snapshot));
+    expect(result.current).toBe(newer);
+  });
+
+  it("keeps a valid event snapshot when the initial invoke resolves with null", async () => {
+    let finishInvoke: ((value: UsageSnapshot | null) => void) | undefined;
+    let emit: ((event: { payload: UsageSnapshot }) => void) | undefined;
+    vi.mocked(invoke).mockReturnValue(
+      new Promise((resolve) => {
+        finishInvoke = resolve;
+      }),
+    );
+    vi.mocked(listen).mockImplementation(async (_event, handler) => {
+      emit = handler as (event: { payload: UsageSnapshot }) => void;
+      return () => {};
+    });
+
+    const { result } = renderHook(() => useUsageSnapshot());
+    const current = { ...snapshot, observedAt: 84 };
+
+    await waitFor(() => expect(emit).toBeDefined());
+    act(() => emit?.({ payload: current }));
+    await act(async () => finishInvoke?.(null));
+
+    expect(result.current).toBe(current);
+  });
+
+  it("does not regress to equal or older event snapshots", async () => {
+    let emit: ((event: { payload: UsageSnapshot }) => void) | undefined;
+    vi.mocked(invoke).mockResolvedValue(snapshot);
+    vi.mocked(listen).mockImplementation(async (_event, handler) => {
+      emit = handler as (event: { payload: UsageSnapshot }) => void;
+      return () => {};
+    });
+
+    const { result } = renderHook(() => useUsageSnapshot());
+    const current = { ...snapshot, observedAt: 84 };
+
+    await waitFor(() => expect(emit).toBeDefined());
+    act(() => emit?.({ payload: current }));
+    act(() => emit?.({ payload: { ...snapshot, observedAt: 84 } }));
+    act(() => emit?.({ payload: { ...snapshot, observedAt: 21 } }));
+
+    expect(result.current).toBe(current);
+  });
+
+  it("keeps an event snapshot when the initial invoke rejects", async () => {
+    let rejectInvoke: ((reason: Error) => void) | undefined;
+    let emit: ((event: { payload: UsageSnapshot }) => void) | undefined;
+    vi.mocked(invoke).mockReturnValue(
+      new Promise((_resolve, reject) => {
+        rejectInvoke = reject;
+      }),
+    );
+    vi.mocked(listen).mockImplementation(async (_event, handler) => {
+      emit = handler as (event: { payload: UsageSnapshot }) => void;
+      return () => {};
+    });
+
+    const { result } = renderHook(() => useUsageSnapshot());
+    const current = { ...snapshot, observedAt: 84 };
+
+    await waitFor(() => expect(emit).toBeDefined());
+    act(() => emit?.({ payload: current }));
+    await act(async () => rejectInvoke?.(new Error("private invoke detail")));
+
+    expect(result.current).toBe(current);
+  });
+
+  it("keeps an invoked snapshot when listener setup rejects", async () => {
+    vi.mocked(invoke).mockResolvedValue(snapshot);
+    vi.mocked(listen).mockRejectedValue(new Error("private listen detail"));
+
+    const { result } = renderHook(() => useUsageSnapshot());
+
+    await waitFor(() => expect(result.current).toBe(snapshot));
+  });
+
   it("loads once, subscribes once, updates from events, and unlistens", async () => {
     const unlisten = vi.fn();
     let emit: ((event: { payload: UsageSnapshot }) => void) | undefined;

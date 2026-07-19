@@ -10,16 +10,25 @@ export function useUsageSnapshot(): UsageSnapshot | null {
     let active = true;
     let unlisten: (() => void) | undefined;
 
-    void invoke<UsageSnapshot | null>("get_usage_snapshot").then((value) => {
-      if (active) setSnapshot(value);
-    });
+    const updateSnapshot = (value: UsageSnapshot | null) => {
+      if (!active || !value) return;
+      setSnapshot((current) =>
+        !current || value.observedAt > current.observedAt ? value : current,
+      );
+    };
+
+    void invoke<UsageSnapshot | null>("get_usage_snapshot")
+      .then(updateSnapshot)
+      .catch(() => {});
 
     void listen<UsageSnapshot>("usage://snapshot", ({ payload }) => {
-      if (active) setSnapshot(payload);
-    }).then((stopListening) => {
-      if (active) unlisten = stopListening;
-      else stopListening();
-    });
+      updateSnapshot(payload);
+    })
+      .then((stopListening) => {
+        if (active) unlisten = stopListening;
+        else stopListening();
+      })
+      .catch(() => {});
 
     return () => {
       active = false;
