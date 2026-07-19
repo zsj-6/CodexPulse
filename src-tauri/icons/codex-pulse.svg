@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" role="img" aria-label="Codex Pulse app icon">
+  <defs>
+    <linearGradient id="badge" x1="160" y1="120" x2="864" y2="904" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#111A33"/>
+      <stop offset="1" stop-color="#070B16"/>
+    </linearGradient>
+    <linearGradient id="pulse" x1="256" y1="768" x2="800" y2="240" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#6366F1"/>
+      <stop offset="1" stop-color="#22D3EE"/>
+    </linearGradient>
+  </defs>
+  <rect x="92" y="92" width="840" height="840" rx="232" fill="url(#badge)" stroke="#29335B" stroke-width="20"/>
+  <circle cx="512" cy="512" r="272" fill="none" stroke="#182345" stroke-width="72"/>
+  <path d="M278 600a272 272 0 0 1 443-288" fill="none" stroke="url(#pulse)" stroke-width="72" stroke-linecap="round"/>
+  <path d="M276 594h128l58-142 88 258 68-166h130" fill="none" stroke="#67E8F9" stroke-width="54" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="748" cy="544" r="54" fill="#F8FAFC" stroke="#22D3EE" stroke-width="24"/>
+</svg>

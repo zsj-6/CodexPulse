@@ -164,28 +164,17 @@ pub fn start_watcher(
     state: UsageState,
 ) -> Result<Option<UsageWatcher>, UsageWatcherError> {
     let watchers = Arc::new(Mutex::new(Vec::new()));
-    let trusted_root = TrustedSessionsRoot::open(&root)?;
-    let recovery_task = if let Some(trusted_root) = trusted_root {
-        watchers
+    let recovery_watchers = Arc::clone(&watchers);
+    let recovery_task = Some(tauri::async_runtime::spawn(async move {
+        let watcher = recover_watcher(root, Duration::from_secs(5), move |trusted_root| {
+            install_active_watcher(app.clone(), trusted_root, state.clone())
+        })
+        .await;
+        recovery_watchers
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push(install_active_watcher(app, trusted_root, state)?);
-        None
-    } else {
-        let recovery_watchers = Arc::clone(&watchers);
-        Some(tauri::async_runtime::spawn(async move {
-            let Ok(Some(trusted_root)) = wait_for_sessions_root(root, Duration::from_secs(5)).await
-            else {
-                return;
-            };
-            if let Ok(watcher) = install_active_watcher(app, trusted_root, state) {
-                recovery_watchers
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .push(watcher);
-            }
-        }))
-    };
+            .push(watcher);
+    }));
 
     Ok(Some(UsageWatcher {
         _watchers: watchers,
@@ -193,19 +182,26 @@ pub fn start_watcher(
     }))
 }
 
-async fn wait_for_sessions_root(
+async fn recover_watcher<T, Install, InstallFuture>(
     root: PathBuf,
     retry_delay: Duration,
-) -> Result<Option<TrustedSessionsRoot>, UsageWatcherError> {
+    mut install: Install,
+) -> T
+where
+    Install: FnMut(TrustedSessionsRoot) -> InstallFuture,
+    InstallFuture: std::future::Future<Output = Result<T, UsageWatcherError>>,
+{
     loop {
-        if let Some(trusted) = TrustedSessionsRoot::open(&root)? {
-            return Ok(Some(trusted));
+        if let Ok(Some(trusted_root)) = TrustedSessionsRoot::open(&root) {
+            if let Ok(watcher) = install(trusted_root).await {
+                return watcher;
+            }
         }
         tokio::time::sleep(retry_delay).await;
     }
 }
 
-fn install_active_watcher(
+async fn install_active_watcher(
     app: AppHandle,
     trusted_root: TrustedSessionsRoot,
     state: UsageState,
@@ -227,9 +223,7 @@ fn install_active_watcher(
         .watch(&trusted_root.watch_path, RecursiveMode::Recursive)
         .map_err(|_| UsageWatcherError::Watch)?;
 
-    if let Some(snapshot) =
-        tauri::async_runtime::block_on(seed_initial_state(&trusted_root, &state))?
-    {
+    if let Some(snapshot) = seed_initial_state(&trusted_root, &state).await? {
         let _ = app.emit(SNAPSHOT_EVENT, snapshot);
     }
 
@@ -341,7 +335,15 @@ pub fn debounce_deadline(
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, path::Path, time::Duration};
+    use std::{
+        fs,
+        path::Path,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
+        time::Duration,
+    };
 
     use tokio::time::Instant;
 
@@ -509,20 +511,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn missing_sessions_directory_is_detected_after_creation() {
-        let temp = tempfile::tempdir().unwrap();
-        let sessions = temp.path().join(".codex/sessions");
-        let waiting = tokio::spawn(super::wait_for_sessions_root(
-            sessions.clone(),
-            Duration::from_millis(10),
-        ));
-        tokio::time::sleep(Duration::from_millis(15)).await;
-        fs::create_dir_all(&sessions).unwrap();
-        let trusted = waiting.await.unwrap().unwrap();
-        assert!(trusted.is_some());
-    }
-
-    #[tokio::test]
     async fn recovered_root_seeds_state_from_existing_session() {
         let temp = tempfile::tempdir().unwrap();
         let sessions = temp.path().join(".codex/sessions");
@@ -533,6 +521,42 @@ mod tests {
         let seeded = super::seed_initial_state(&trusted, &state).await.unwrap();
         assert_eq!(seeded.unwrap().observed_at, 1_784_419_500);
         assert_eq!(state.current().await.unwrap().observed_at, 1_784_419_500);
+    }
+
+    #[tokio::test]
+    async fn async_recovery_retries_install_and_retains_seeded_watcher() {
+        let temp = tempfile::tempdir().unwrap();
+        let sessions = temp.path().join(".codex/sessions");
+        let state = UsageState::default();
+        let recovery_state = state.clone();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let recovery_attempts = Arc::clone(&attempts);
+        let recovery = tokio::spawn(super::recover_watcher(
+            sessions.clone(),
+            Duration::from_millis(10),
+            move |trusted| {
+                let state = recovery_state.clone();
+                let attempts = Arc::clone(&recovery_attempts);
+                async move {
+                    if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                        return Err(super::UsageWatcherError::Watch);
+                    }
+                    super::seed_initial_state(&trusted, &state).await?;
+                    Ok("retained-watcher")
+                }
+            },
+        ));
+
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        write_snapshot(
+            &sessions.join("existing.jsonl"),
+            "2026-07-19T00:06:00Z",
+            360,
+        );
+
+        assert_eq!(recovery.await.unwrap(), "retained-watcher");
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(state.current().await.unwrap().observed_at, 1_784_419_560);
     }
 
     fn write_snapshot(path: &Path, timestamp: &str, total_tokens: u64) {
