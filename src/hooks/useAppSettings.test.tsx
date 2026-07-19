@@ -297,6 +297,60 @@ describe("useAppSettings", () => {
     expect(result.current.settings.appearance).toEqual({ accent: "#FFFFFF", scale: 1.5 });
   });
 
+  it("does not let an older same-field request replace a newer successful draft", async () => {
+    const firstAccent = deferred<AppSettings>();
+    const latestAccent = deferred<AppSettings>();
+    const scaleUpdate = deferred<AppSettings>();
+    const updates = [firstAccent, latestAccent, scaleUpdate];
+    let updateCall = 0;
+    listen.mockResolvedValue(vi.fn());
+    invoke.mockImplementation((command) => {
+      if (command === "get_settings") return Promise.resolve(NATIVE_SETTINGS);
+      if (command === "update_appearance") {
+        const update = updates[updateCall];
+        updateCall += 1;
+        return update.promise;
+      }
+      throw new Error(`Unexpected command: ${command}`);
+    });
+    const { result } = renderHook(() => useAppSettings());
+    await waitFor(() => expect(result.current.settings).toEqual(NATIVE_SETTINGS));
+
+    let firstRequest!: Promise<void>;
+    let latestRequest!: Promise<void>;
+    act(() => {
+      firstRequest = result.current.updateAppearance({ accent: "#111111" });
+      latestRequest = result.current.updateAppearance({ accent: "#222222" });
+    });
+    latestAccent.resolve({
+      ...NATIVE_SETTINGS,
+      revision: 4,
+      appearance: { accent: "#222222", scale: 1.25 },
+    });
+    await act(() => latestRequest);
+
+    let scaleRequest!: Promise<void>;
+    act(() => {
+      scaleRequest = result.current.updateAppearance({ scale: 1.5 });
+    });
+    expect(invoke).toHaveBeenNthCalledWith(4, "update_appearance", {
+      accent: "#222222",
+      scale: 1.5,
+    });
+
+    scaleUpdate.resolve({
+      ...NATIVE_SETTINGS,
+      revision: 5,
+      appearance: { accent: "#222222", scale: 1.5 },
+    });
+    firstAccent.resolve({
+      ...NATIVE_SETTINGS,
+      revision: 3,
+      appearance: { accent: "#111111", scale: 1.25 },
+    });
+    await act(() => Promise.all([firstRequest, scaleRequest]));
+  });
+
   it("does not let a stale success clear the latest update failure", async () => {
     const first = deferred<AppSettings>();
     const latest = deferred<AppSettings>();

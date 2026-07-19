@@ -36,14 +36,23 @@ export function useAppSettings(): {
   const acceptedNativeRevisionRef = useRef(-1);
   const draftAppearanceRef = useRef(DEFAULT_SETTINGS.appearance);
   const pendingPatchesRef = useRef(new Map<number, Partial<AppearancePreferences>>());
+  const latestFieldTokenRef = useRef<Record<keyof AppearancePreferences, number>>({
+    accent: 0,
+    scale: 0,
+  });
   const nextUpdateTokenRef = useRef(0);
   const latestUpdateTokenRef = useRef(0);
   const mountedRef = useRef(false);
 
   const reconcileDraft = useCallback(() => {
     let draft = { ...settingsRef.current.appearance };
-    for (const patch of pendingPatchesRef.current.values()) {
-      draft = { ...draft, ...patch };
+    for (const [token, patch] of pendingPatchesRef.current) {
+      if (patch.accent !== undefined && latestFieldTokenRef.current.accent === token) {
+        draft.accent = patch.accent;
+      }
+      if (patch.scale !== undefined && latestFieldTokenRef.current.scale === token) {
+        draft.scale = patch.scale;
+      }
     }
     draftAppearanceRef.current = draft;
   }, []);
@@ -102,6 +111,8 @@ export function useAppSettings(): {
     const token = nextUpdateTokenRef.current + 1;
     nextUpdateTokenRef.current = token;
     latestUpdateTokenRef.current = token;
+    if (patch.accent !== undefined) latestFieldTokenRef.current.accent = token;
+    if (patch.scale !== undefined) latestFieldTokenRef.current.scale = token;
     pendingPatchesRef.current.set(token, patch);
     draftAppearanceRef.current = { ...draftAppearanceRef.current, ...patch };
     const requested = draftAppearanceRef.current;
