@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type PointerEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type MouseEvent, type PointerEvent } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Capsule } from "../components/Capsule";
@@ -43,11 +43,13 @@ export default function App() {
 
   const beginDragHold = useCallback((event: PointerEvent<HTMLElement>) => {
     const target = event.target instanceof Element ? event.target : undefined;
+    const capsule = target?.closest(".capsule");
+    const interactiveTarget = target?.closest(
+      "[data-no-drag], button, [role='button'], [role='tab'], [role='link'], a, input, label, select, textarea, summary, [contenteditable=''], [contenteditable='true']",
+    );
     if (
       event.button !== 0 ||
-      target?.closest(
-        "[data-no-drag], button, [role='button'], [role='tab'], [role='link'], a[href], input, label, select, textarea, summary, [contenteditable=''], [contenteditable='true']",
-      )
+      (interactiveTarget && interactiveTarget !== capsule)
     ) {
       clearPendingDrag();
       return;
@@ -60,18 +62,35 @@ export default function App() {
       dragHoldTimer.current = undefined;
       if (dragPointerId.current !== event.pointerId) return;
       dragStarted.current = true;
-      suppressNextToggle.current = true;
       void Promise.resolve(getCurrentWindow().startDragging()).catch(() => {});
     }, WINDOW_DRAG_HOLD_MS);
   }, [clearPendingDrag]);
 
-  const endDragHold = useCallback((event: PointerEvent<HTMLElement>) => {
-    if (dragPointerId.current === undefined || dragPointerId.current === event.pointerId) {
-      clearPendingDrag();
-    }
+  const endDragHold = useCallback((pointerId: number) => {
+    if (dragPointerId.current !== pointerId) return;
+    const completedDrag = dragStarted.current;
+    clearPendingDrag();
+    suppressNextToggle.current = completedDrag;
   }, [clearPendingDrag]);
 
   useEffect(() => clearPendingDrag, [clearPendingDrag]);
+
+  useEffect(() => {
+    const onPointerEnd = (event: globalThis.PointerEvent) => endDragHold(event.pointerId);
+    window.addEventListener("pointerup", onPointerEnd);
+    window.addEventListener("pointercancel", onPointerEnd);
+    return () => {
+      window.removeEventListener("pointerup", onPointerEnd);
+      window.removeEventListener("pointercancel", onPointerEnd);
+    };
+  }, [endDragHold]);
+
+  const suppressDraggedClick = useCallback((event: MouseEvent<HTMLElement>) => {
+    if (!suppressNextToggle.current) return;
+    suppressNextToggle.current = false;
+    event.preventDefault();
+    event.stopPropagation();
+  }, []);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -140,19 +159,14 @@ export default function App() {
       onPointerLeave={onPointerLeave}
       onFocusCapture={autoCollapse.onFocusCapture}
       onPointerDown={beginDragHold}
-      onPointerUp={endDragHold}
-      onPointerCancel={endDragHold}
+      onPointerUp={(event) => endDragHold(event.pointerId)}
+      onPointerCancel={(event) => endDragHold(event.pointerId)}
+      onClickCapture={suppressDraggedClick}
     >
       <Capsule
         window={constrainedWindow}
         expanded={expanded}
-        onToggle={() => {
-          if (suppressNextToggle.current) {
-            suppressNextToggle.current = false;
-            return;
-          }
-          setExpanded((value) => !value);
-        }}
+        onToggle={() => setExpanded((value) => !value)}
       />
       {expanded && snapshot ? <DetailCard snapshot={snapshot} /> : null}
       {expanded ? (

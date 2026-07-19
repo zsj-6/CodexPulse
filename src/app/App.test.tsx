@@ -85,13 +85,13 @@ describe("App", () => {
     expect(screen.getByTestId("reset-countdown")).toHaveTextContent("1m");
   });
 
-  it("starts native dragging after a long press anywhere on the compact surface", () => {
+  it("starts native dragging after a long press on the compact capsule surface", () => {
     vi.useFakeTimers();
     mockUseUsageSnapshot.mockReturnValue(DUAL_WINDOW_SNAPSHOT);
     render(<App />);
 
-    const surface = screen.getByTestId("monitor-surface");
-    fireEvent.pointerDown(surface, { button: 0 });
+    const capsule = screen.getByRole("button", { name: "展开额度详情" });
+    fireEvent.pointerDown(capsule, { button: 0 });
     act(() => vi.advanceTimersByTime(199));
     expect(startDragging).not.toHaveBeenCalled();
     act(() => vi.advanceTimersByTime(1));
@@ -104,11 +104,10 @@ describe("App", () => {
     mockUseUsageSnapshot.mockReturnValue(DUAL_WINDOW_SNAPSHOT);
     render(<App />);
 
-    const surface = screen.getByTestId("monitor-surface");
     const capsule = screen.getByRole("button", { name: "展开额度详情" });
-    fireEvent.pointerDown(surface, { button: 0 });
+    fireEvent.pointerDown(capsule, { button: 0 });
     act(() => vi.advanceTimersByTime(100));
-    fireEvent.pointerUp(surface, { button: 0 });
+    fireEvent.pointerUp(capsule, { button: 0 });
     fireEvent.click(capsule);
 
     expect(startDragging).not.toHaveBeenCalled();
@@ -143,10 +142,12 @@ describe("App", () => {
     link.href = "#details";
     const tab = document.createElement("div");
     tab.setAttribute("role", "tab");
-    surface.append(noDrag, link, tab);
+    const button = document.createElement("button");
+    button.textContent = "Secondary action";
+    surface.append(noDrag, link, tab, button);
 
     for (const target of [
-      screen.getByRole("button", { name: "收起额度详情" }),
+      button,
       screen.getByLabelText("Accent color"),
       screen.getByText("Accent"),
       screen.getByRole("link"),
@@ -160,36 +161,38 @@ describe("App", () => {
     expect(startDragging).not.toHaveBeenCalled();
   });
 
-  it("clears the pending drag on pointer release and cancellation", () => {
+  it("clears the pending drag when release or cancellation happens outside the surface", () => {
     vi.useFakeTimers();
     mockUseUsageSnapshot.mockReturnValue(DUAL_WINDOW_SNAPSHOT);
     render(<App />);
-    const surface = screen.getByTestId("monitor-surface");
+    const capsule = screen.getByRole("button", { name: "展开额度详情" });
 
-    fireEvent.pointerDown(surface, { button: 0, pointerId: 1 });
-    fireEvent.pointerUp(surface, { button: 0, pointerId: 1 });
+    fireEvent.pointerDown(capsule, { button: 0, pointerId: 1 });
+    fireEvent.pointerUp(window, { button: 0, pointerId: 1 });
     act(() => vi.advanceTimersByTime(200));
     expect(startDragging).not.toHaveBeenCalled();
 
-    fireEvent.pointerDown(surface, { button: 0, pointerId: 2 });
-    fireEvent.pointerCancel(surface, { pointerId: 2 });
+    fireEvent.pointerDown(capsule, { button: 0, pointerId: 2 });
+    fireEvent.pointerCancel(window, { pointerId: 2 });
     act(() => vi.advanceTimersByTime(200));
     expect(startDragging).not.toHaveBeenCalled();
   });
 
-  it("suppresses the click that follows a completed drag", () => {
+  it("suppresses the click following a completed drag before it reaches another control", () => {
     vi.useFakeTimers();
     mockUseUsageSnapshot.mockReturnValue(DUAL_WINDOW_SNAPSHOT);
     render(<App />);
-    const surface = screen.getByTestId("monitor-surface");
-
-    fireEvent.pointerDown(surface, { button: 0, pointerId: 1 });
-    act(() => vi.advanceTimersByTime(200));
-    fireEvent.pointerUp(surface, { button: 0, pointerId: 1 });
     fireEvent.click(screen.getByRole("button", { name: "展开额度详情" }));
+    const capsule = screen.getByRole("button", { name: "收起额度详情" });
+    const checkbox = screen.getByRole("checkbox");
+    fireEvent.pointerDown(capsule, { button: 0, pointerId: 1 });
+    act(() => vi.advanceTimersByTime(200));
+    fireEvent.pointerUp(window, { button: 0, pointerId: 1 });
+    fireEvent.click(checkbox);
 
     expect(startDragging).toHaveBeenCalledOnce();
-    expect(screen.queryByRole("complementary")).not.toBeInTheDocument();
+    expect(setAutostart).not.toHaveBeenCalled();
+    expect(screen.getByRole("complementary", { name: "Codex 额度详情" })).toBeInTheDocument();
   });
 
   it("removes the old dedicated drag control and uses compact copy", () => {
