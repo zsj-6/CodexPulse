@@ -589,6 +589,42 @@ describe("useAppSettings", () => {
     expect(result.current.error).toBe("开机启动设置失败，请重试。");
   });
 
+  it("clears a tray failure only after newer settings change autostart truth", async () => {
+    listen.mockImplementation((event, handler) => {
+      if (event === "settings://changed") settingsEventHandler = handler;
+      else if (event === "autostart://failed") autostartFailureHandler = handler;
+      return Promise.resolve(vi.fn());
+    });
+    invoke.mockImplementation((command) => {
+      if (command === "get_settings") return Promise.resolve(NATIVE_SETTINGS);
+      throw new Error(`Unexpected command: ${command}`);
+    });
+    const { result } = renderHook(() => useAppSettings());
+    await waitFor(() => expect(result.current.settings).toEqual(NATIVE_SETTINGS));
+    act(() => autostartFailureHandler?.({ payload: undefined } as Event<void>));
+    expect(result.current.error).toBe("开机启动设置失败，请重试。");
+
+    act(() => settingsEventHandler?.({
+      payload: {
+        ...NATIVE_SETTINGS,
+        revision: 3,
+        appearance: { ...NATIVE_SETTINGS.appearance, accent: "#FFFFFF" },
+      },
+    } as Event<AppSettings>));
+    expect(result.current.error).toBe("开机启动设置失败，请重试。");
+
+    act(() => settingsEventHandler?.({
+      payload: {
+        ...NATIVE_SETTINGS,
+        revision: 4,
+        desktop: { ...NATIVE_SETTINGS.desktop, autostart: true },
+      },
+    } as Event<AppSettings>));
+
+    expect(result.current.settings.desktop.autostart).toBe(true);
+    expect(result.current.error).toBeNull();
+  });
+
   it("does not let a later appearance success suppress an autostart rejection", async () => {
     const autostart = deferred<AppSettings>();
     const appearance = deferred<AppSettings>();

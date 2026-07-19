@@ -47,6 +47,7 @@ export function useAppSettings(): {
   const nextUpdateTokenRef = useRef(0);
   const latestAppearanceTokenRef = useRef(0);
   const latestAutostartTokenRef = useRef(0);
+  const trayAutostartFailureRef = useRef<{ token: number; autostart: boolean } | null>(null);
   const mountedRef = useRef(false);
 
   const reconcileDraft = useCallback(() => {
@@ -65,6 +66,11 @@ export function useAppSettings(): {
   const applyIfNewer = useCallback((candidate: AppSettings) => {
     if (candidate.revision <= acceptedNativeRevisionRef.current) return;
     acceptedNativeRevisionRef.current = candidate.revision;
+    const trayFailure = trayAutostartFailureRef.current;
+    if (trayFailure && candidate.desktop.autostart !== trayFailure.autostart) {
+      trayAutostartFailureRef.current = null;
+      setAutostartError((current) => current?.token === trayFailure.token ? null : current);
+    }
     settingsRef.current = candidate;
     reconcileDraft();
     setSettings(candidate);
@@ -74,6 +80,10 @@ export function useAppSettings(): {
     const token = nextUpdateTokenRef.current + 1;
     nextUpdateTokenRef.current = token;
     latestAutostartTokenRef.current = token;
+    trayAutostartFailureRef.current = {
+      token,
+      autostart: settingsRef.current.desktop.autostart,
+    };
     setAutostartError({ message: AUTOSTART_ERROR, token });
   }, []);
 
