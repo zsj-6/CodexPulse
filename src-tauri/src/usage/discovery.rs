@@ -25,6 +25,14 @@ pub fn recent_jsonl_files(root: &Path, limit: usize) -> Result<Vec<PathBuf>, Dis
         return Ok(Vec::new());
     }
 
+    if fs::symlink_metadata(root)?.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Codex sessions root must not be a symlink",
+        )
+        .into());
+    }
+
     let mut candidates = Vec::new();
     collect_jsonl_files(root, &mut candidates)?;
     candidates.sort_by(|a, b| {
@@ -141,6 +149,22 @@ mod tests {
             .unwrap();
     }
 
+    #[cfg(unix)]
+    fn symlink_dir(original: &Path, link: &Path) -> std::io::Result<()> {
+        std::os::unix::fs::symlink(original, link)
+    }
+
+    #[cfg(windows)]
+    fn symlink_dir(original: &Path, link: &Path) -> std::io::Result<()> {
+        std::os::windows::fs::symlink_dir(original, link).map_err(|error| {
+            if error.raw_os_error() == Some(1314) {
+                std::io::Error::new(std::io::ErrorKind::PermissionDenied, error)
+            } else {
+                error
+            }
+        })
+    }
+
     #[test]
     fn session_root_is_bounded_beneath_supplied_home() {
         assert_eq!(
@@ -196,6 +220,25 @@ mod tests {
             vec![newest, middle]
         );
         assert!(recent_jsonl_files(&sessions, 0).unwrap().is_empty());
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn rejects_a_sessions_root_that_is_a_directory_symlink() {
+        let temp = tempfile::tempdir().unwrap();
+        let real_sessions = temp.path().join("real-sessions");
+        let linked_sessions = temp.path().join("linked-sessions");
+        write_fixture(real_sessions.join("session.jsonl"), OLD_FIXTURE);
+
+        if let Err(error) = symlink_dir(&real_sessions, &linked_sessions) {
+            #[cfg(windows)]
+            if error.kind() == std::io::ErrorKind::PermissionDenied {
+                return;
+            }
+            panic!("failed to create directory symlink: {error}");
+        }
+
+        assert!(recent_jsonl_files(&linked_sessions, 20).is_err());
     }
 
     #[test]
