@@ -6,7 +6,7 @@ use super::model::{AllowanceWindow, TokenUsage, UsageSnapshot};
 #[derive(Debug, thiserror::Error)]
 pub enum ParseUsageError {
     #[error("invalid Codex JSONL record")]
-    InvalidJson(#[from] serde_json::Error),
+    InvalidJson,
     #[error("invalid Codex JSONL record")]
     InvalidTimestamp,
 }
@@ -60,7 +60,7 @@ struct RawWindow {
 }
 
 pub fn parse_usage_line(line: &str) -> Result<Option<UsageSnapshot>, ParseUsageError> {
-    let raw: RawEnvelope = serde_json::from_str(line)?;
+    let raw: RawEnvelope = serde_json::from_str(line).map_err(|_| ParseUsageError::InvalidJson)?;
     if raw
         .payload
         .as_ref()
@@ -141,6 +141,7 @@ impl From<RawTokenUsage> for TokenUsage {
 #[cfg(test)]
 mod tests {
     use super::parse_usage_line;
+    use std::error::Error;
 
     #[test]
     fn parses_primary_allowance_and_tokens() {
@@ -184,5 +185,23 @@ mod tests {
         let malformed = include_str!("fixtures/malformed_tail.jsonl").trim();
         let error = parse_usage_line(malformed).unwrap_err();
         assert_eq!(error.to_string(), "invalid Codex JSONL record");
+    }
+
+    #[test]
+    fn invalid_json_error_does_not_retain_sensitive_values() {
+        let sensitive_value = "sk-private-regression-sentinel";
+        let line = format!(
+            r#"{{"payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":"{sensitive_value}"}}}}}}}}"#
+        );
+
+        let error = parse_usage_line(&line).unwrap_err();
+        let debug = format!("{error:?}");
+        let leaked_in_debug = debug.contains(sensitive_value);
+        let retains_source = error.source().is_some();
+
+        assert!(
+            !leaked_in_debug && !retains_source,
+            "parse error leaked sensitive data: leaked_in_debug={leaked_in_debug}, retains_source={retains_source}"
+        );
     }
 }
