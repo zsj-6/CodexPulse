@@ -43,7 +43,7 @@ npm.cmd run tauri dev
 如果 `cargo` 不在 `PATH`，可将上面的 Rust 命令替换为显式路径，例如：
 
 ```powershell
-C:\Users\Lenovo\.cargo\bin\cargo.exe test --manifest-path src-tauri/Cargo.toml
+& "$env:USERPROFILE\.cargo\bin\cargo.exe" test --manifest-path src-tauri/Cargo.toml
 ```
 
 ## 测试
