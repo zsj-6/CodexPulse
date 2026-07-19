@@ -1,5 +1,5 @@
 import { act, renderHook, waitFor } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { UsageSnapshot } from "../model/usage";
@@ -17,12 +17,38 @@ const snapshot: UsageSnapshot = {
     reasoningOutputTokens: 4,
     totalTokens: 10,
   },
-  observedAt: 42,
+  observedAt: 2_000_000_000,
   stale: false,
 };
 
 describe("useUsageSnapshot", () => {
   beforeEach(() => vi.clearAllMocks());
+  afterEach(() => vi.useRealTimers());
+
+  it("subscribes before requesting initial state so registration cannot lose an event", async () => {
+    let finishListening: ((value: () => void) => void) | undefined;
+    vi.mocked(listen).mockReturnValue(new Promise((resolve) => { finishListening = resolve; }));
+    vi.mocked(invoke).mockResolvedValue(snapshot);
+
+    renderHook(() => useUsageSnapshot());
+    expect(listen).toHaveBeenCalledOnce();
+    expect(invoke).not.toHaveBeenCalled();
+    await act(async () => finishListening?.(() => {}));
+    expect(invoke).toHaveBeenCalledOnce();
+  });
+
+  it("updates freshness as wall time advances without a backend event", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime((snapshot.observedAt + 1) * 1_000);
+    vi.mocked(listen).mockResolvedValue(() => {});
+    vi.mocked(invoke).mockResolvedValue(snapshot);
+    const { result } = renderHook(() => useUsageSnapshot());
+    await act(async () => Promise.resolve());
+    expect(result.current?.stale).toBe(false);
+    act(() => vi.advanceTimersByTime(15 * 60 * 1_000));
+    expect(result.current?.stale).toBe(true);
+    vi.useRealTimers();
+  });
 
   it("keeps a newer event snapshot when the initial invoke resolves late", async () => {
     let finishInvoke: ((value: UsageSnapshot | null) => void) | undefined;
@@ -38,7 +64,7 @@ describe("useUsageSnapshot", () => {
     });
 
     const { result } = renderHook(() => useUsageSnapshot());
-    const newer = { ...snapshot, observedAt: 84 };
+    const newer = { ...snapshot, observedAt: snapshot.observedAt + 42 };
 
     await waitFor(() => expect(emit).toBeDefined());
     act(() => emit?.({ payload: newer }));
@@ -62,7 +88,7 @@ describe("useUsageSnapshot", () => {
     });
 
     const { result } = renderHook(() => useUsageSnapshot());
-    const current = { ...snapshot, observedAt: 84 };
+    const current = { ...snapshot, observedAt: snapshot.observedAt + 42 };
 
     await waitFor(() => expect(emit).toBeDefined());
     act(() => emit?.({ payload: current }));
@@ -80,12 +106,12 @@ describe("useUsageSnapshot", () => {
     });
 
     const { result } = renderHook(() => useUsageSnapshot());
-    const current = { ...snapshot, observedAt: 84 };
+    const current = { ...snapshot, observedAt: snapshot.observedAt + 42 };
 
     await waitFor(() => expect(emit).toBeDefined());
     act(() => emit?.({ payload: current }));
-    act(() => emit?.({ payload: { ...snapshot, observedAt: 84 } }));
-    act(() => emit?.({ payload: { ...snapshot, observedAt: 21 } }));
+    act(() => emit?.({ payload: { ...snapshot, observedAt: current.observedAt } }));
+    act(() => emit?.({ payload: { ...snapshot, observedAt: snapshot.observedAt - 21 } }));
 
     expect(result.current).toBe(current);
   });
@@ -104,7 +130,7 @@ describe("useUsageSnapshot", () => {
     });
 
     const { result } = renderHook(() => useUsageSnapshot());
-    const current = { ...snapshot, observedAt: 84 };
+    const current = { ...snapshot, observedAt: snapshot.observedAt + 42 };
 
     await waitFor(() => expect(emit).toBeDefined());
     act(() => emit?.({ payload: current }));
@@ -139,7 +165,7 @@ describe("useUsageSnapshot", () => {
     expect(listen).toHaveBeenCalledOnce();
     expect(listen).toHaveBeenCalledWith("usage://snapshot", expect.any(Function));
 
-    const update = { ...snapshot, observedAt: 84 };
+    const update = { ...snapshot, observedAt: snapshot.observedAt + 42 };
     act(() => emit?.({ payload: update }));
     expect(result.current).toBe(update);
 

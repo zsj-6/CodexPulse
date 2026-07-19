@@ -1,6 +1,4 @@
-# CodexPulse 隐私说明
-
-## 明确边界
+# Codex Pulse 隐私说明
 
 ```text
 Reads: %USERPROFILE%\.codex\sessions\**\*.jsonl
@@ -10,10 +8,10 @@ Uploads: nothing
 Telemetry: none
 ```
 
-CodexPulse 当前只提供本地 Plus/Pro 用量监控。解析器在内存中检查 event type，以筛选 `token_count` 记录；它还读取记录 timestamp，将其映射为 `observedAt`，用于选择较新的快照、判断数据新鲜度并在 UI 中显示采样时间。除此之外，解析器只映射额度窗口（rate-limit）和 token 计数字段；未知字段与其他 session 内容会被丢弃，不会持久化。应用不会把 prompts、responses、code、cookies、access tokens 或项目文件名复制到自己的存储中。
+解析器只在内存中读取 `token_count` 记录的时间戳、额度窗口和 token 计数。未知字段会被忽略；prompts、responses、code、cookies、access tokens 和项目文件名不会被复制到应用状态、日志或持久化存储。
 
-应用的文件发现范围固定在 `%USERPROFILE%\.codex\sessions` 下的 `.jsonl` 文件，并拒绝非 JSONL、越出该目录的路径和符号链接绕行。因此，位于 `%USERPROFILE%\.codex\auth.json` 的认证数据不在读取范围内。
+文件发现严格限制在 `%USERPROFILE%\.codex\sessions` 下的 `.jsonl` 文件，并拒绝非 JSONL、越界路径和符号链接绕行。应用启动时目录不存在，会每 5 秒只检查该固定目录是否出现；目录出现后才建立事件驱动的递归监听，不会忙循环扫描，也不会扩大到 `.codex` 里的其他文件。
 
-当前唯一持久化内容是 accent color 和 UI scale，它们保存在本机 WebView 的 `localStorage`。用量快照仅保留在进程内存中；当前阶段没有 SQLite 历史库、云同步、网络上传、遥测、OpenAI API provider 或费用/价值估算。
+当前用量快照只保存在进程内存中。数据采样时间超过 15 分钟会在界面标记为过期；这项判断仅使用本机时钟。唯一持久化内容是 WebView `localStorage` 中的强调色和 UI 缩放。
 
-路线图中的 OpenAI API actual cost 和 API-equivalent estimate 均未实现，也不在本阶段显示。未来若加入，API 凭据须存入 Windows Credential Manager，实际费用和估算值须保持严格分离，并另行更新本文档说明新增的数据访问与存储边界。
+当前阶段没有 SQLite 历史、云同步、网络上传、遥测、OpenAI API provider、实际费用或价值估算。未来若加入 API 功能，凭据必须进入 Windows Credential Manager，实际费用和估算值必须严格分开展示，并同步更新本说明。

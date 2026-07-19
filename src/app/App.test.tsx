@@ -6,6 +6,8 @@ import { useUsageSnapshot } from "../hooks/useUsageSnapshot";
 import App from "./App";
 
 vi.mock("../hooks/useUsageSnapshot", () => ({ useUsageSnapshot: vi.fn() }));
+const startDragging = vi.fn();
+vi.mock("@tauri-apps/api/window", () => ({ getCurrentWindow: () => ({ startDragging }) }));
 const mockUseUsageSnapshot = vi.mocked(useUsageSnapshot);
 
 const DUAL_WINDOW_SNAPSHOT: UsageSnapshot = {
@@ -33,10 +35,29 @@ describe("App", () => {
     mockUseUsageSnapshot.mockReturnValue(DUAL_WINDOW_SNAPSHOT);
     render(<App />);
     expect(screen.getByTestId("capsule-window")).toHaveTextContent("20%");
+    expect(screen.getByTestId("reset-countdown")).toBeInTheDocument();
     expect(screen.getByTestId("capsule-window")).toHaveTextContent("7天");
     await userEvent.click(screen.getByRole("button", { name: "展开额度详情" }));
     expect(screen.getAllByTestId("allowance-window")).toHaveLength(2);
     expect(screen.getByText("2,000")).toBeInTheDocument();
+  });
+
+  it("updates the compact countdown every second", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime((DUAL_WINDOW_SNAPSHOT.windows[1].resetsAt - 61) * 1_000);
+    mockUseUsageSnapshot.mockReturnValue(DUAL_WINDOW_SNAPSHOT);
+    render(<App />);
+    expect(screen.getByTestId("reset-countdown")).toHaveTextContent("1m 1s");
+    act(() => vi.advanceTimersByTime(1_000));
+    expect(screen.getByTestId("reset-countdown")).toHaveTextContent("1m");
+  });
+
+  it("has a native drag handle separate from click-to-expand", () => {
+    mockUseUsageSnapshot.mockReturnValue(DUAL_WINDOW_SNAPSHOT);
+    render(<App />);
+    fireEvent.pointerDown(screen.getByRole("button", { name: "移动悬浮窗" }), { button: 0 });
+    expect(startDragging).toHaveBeenCalledOnce();
+    expect(screen.queryByRole("complementary")).not.toBeInTheDocument();
   });
 
   it("breaks equally constrained windows by the earliest reset time", () => {

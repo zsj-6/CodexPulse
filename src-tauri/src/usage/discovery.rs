@@ -49,13 +49,18 @@ pub fn recent_jsonl_files(root: &Path, limit: usize) -> Result<Vec<PathBuf>, Dis
 }
 
 pub fn newest_snapshot(files: &[PathBuf]) -> Result<Option<UsageSnapshot>, DiscoveryError> {
+    let mut newest: Option<UsageSnapshot> = None;
     for path in files {
         if let Some(snapshot) = newest_snapshot_in_file(path)? {
-            return Ok(Some(snapshot));
+            if newest
+                .as_ref()
+                .is_none_or(|current| snapshot.observed_at > current.observed_at)
+            {
+                newest = Some(snapshot);
+            }
         }
     }
-
-    Ok(None)
+    Ok(newest)
 }
 
 struct Candidate {
@@ -271,6 +276,24 @@ mod tests {
         let snapshot = newest_snapshot(&[invalid, valid]).unwrap().unwrap();
 
         assert_eq!(snapshot.observed_at, OLD_TIMESTAMP);
+    }
+
+    #[test]
+    fn compares_record_timestamps_even_when_newer_record_is_in_older_touched_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let sessions = temp.path().join("sessions");
+        let touched_newer = sessions.join("touched-newer.jsonl");
+        let newer_record = sessions.join("newer-record.jsonl");
+        write_fixture(&touched_newer, OLD_FIXTURE);
+        write_fixture(&newer_record, NEW_FIXTURE);
+        let now = SystemTime::now();
+        set_modified(&touched_newer, now);
+        set_modified(&newer_record, now - Duration::from_secs(10));
+        let files = recent_jsonl_files(&sessions, 20).unwrap();
+        assert_eq!(
+            newest_snapshot(&files).unwrap().unwrap().observed_at,
+            NEW_TIMESTAMP
+        );
     }
 
     #[test]

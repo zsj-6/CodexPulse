@@ -1,4 +1,6 @@
 import { clampScale } from "../app/preferences";
+import { LogicalSize, PhysicalPosition } from "@tauri-apps/api/dpi";
+import { currentMonitor, getCurrentWindow } from "@tauri-apps/api/window";
 
 interface Point { x: number; y: number }
 interface Size { width: number; height: number }
@@ -44,8 +46,6 @@ export function createLatestWindowResizer(operation: ResizeOperation): ResizeOpe
 async function applyNativeWindowSize(expanded: boolean, scale: number): Promise<void> {
   if (!("__TAURI_INTERNALS__" in globalThis)) return;
   try {
-    const { LogicalSize, PhysicalPosition } = await import("@tauri-apps/api/dpi");
-    const { currentMonitor, getCurrentWindow } = await import("@tauri-apps/api/window");
     const appWindow = getCurrentWindow();
     const size = windowLogicalSize(expanded, scale);
     const logicalSize = new LogicalSize(size.width, size.height);

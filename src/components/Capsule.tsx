@@ -1,5 +1,6 @@
+import { useEffect, useState } from "react";
 import type { UsageWindow } from "../model/usage";
-import { formatWindowDuration } from "../model/usage";
+import { formatResetCountdown, formatWindowDuration } from "../model/usage";
 
 interface CapsuleProps {
   window?: UsageWindow;
@@ -8,6 +9,11 @@ interface CapsuleProps {
 }
 
 export function Capsule({ window, expanded, onToggle }: CapsuleProps) {
+  const [nowSeconds, setNowSeconds] = useState(() => Date.now() / 1_000);
+  useEffect(() => {
+    const timer = globalThis.setInterval(() => setNowSeconds(Date.now() / 1_000), 1_000);
+    return () => globalThis.clearInterval(timer);
+  }, []);
   const remaining = window
     ? Math.min(100, Math.max(0, window.remainingPercent))
     : undefined;
@@ -27,6 +33,9 @@ export function Capsule({ window, expanded, onToggle }: CapsuleProps) {
             {formatWindowDuration(window.windowMinutes)}
           </span>
           <strong>{Math.round(remaining)}%</strong>
+          <span className="capsule__countdown" data-testid="reset-countdown">
+            {formatResetCountdown(window.resetsAt, nowSeconds)}
+          </span>
           <span className="capsule__track" aria-hidden="true">
             <span style={{ width: `${remaining}%` }} />
           </span>

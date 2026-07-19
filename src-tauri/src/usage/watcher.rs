@@ -113,7 +113,16 @@ pub enum UsageWatcherError {
 }
 
 pub struct UsageWatcher {
-    _watcher: Mutex<RecommendedWatcher>,
+    _watchers: Arc<Mutex<Vec<RecommendedWatcher>>>,
+    recovery_task: Option<tauri::async_runtime::JoinHandle<()>>,
+}
+
+impl Drop for UsageWatcher {
+    fn drop(&mut self) {
+        if let Some(task) = self.recovery_task.take() {
+            task.abort();
+        }
+    }
 }
 
 pub fn initial_snapshot(root: &Path) -> Result<Option<UsageSnapshot>, UsageWatcherError> {
@@ -131,7 +140,22 @@ fn initial_snapshot_from_trusted(
         .map_err(|_| UsageWatcherError::Access)?;
     Ok(files
         .iter()
-        .find_map(|path| snapshot_from_changed_file(root, path)))
+        .filter_map(|path| snapshot_from_changed_file(root, path))
+        .max_by_key(|snapshot| snapshot.observed_at))
+}
+
+async fn seed_initial_state(
+    root: &TrustedSessionsRoot,
+    state: &UsageState,
+) -> Result<Option<UsageSnapshot>, UsageWatcherError> {
+    let Some(snapshot) = initial_snapshot_from_trusted(root)? else {
+        return Ok(None);
+    };
+    if state.replace_if_newer(snapshot.clone()).await {
+        Ok(Some(snapshot))
+    } else {
+        Ok(None)
+    }
 }
 
 pub fn start_watcher(
@@ -139,10 +163,53 @@ pub fn start_watcher(
     root: PathBuf,
     state: UsageState,
 ) -> Result<Option<UsageWatcher>, UsageWatcherError> {
-    let Some(trusted_root) = TrustedSessionsRoot::open(&root)? else {
-        return Ok(None);
+    let watchers = Arc::new(Mutex::new(Vec::new()));
+    let trusted_root = TrustedSessionsRoot::open(&root)?;
+    let recovery_task = if let Some(trusted_root) = trusted_root {
+        watchers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(install_active_watcher(app, trusted_root, state)?);
+        None
+    } else {
+        let recovery_watchers = Arc::clone(&watchers);
+        Some(tauri::async_runtime::spawn(async move {
+            let Ok(Some(trusted_root)) = wait_for_sessions_root(root, Duration::from_secs(5)).await
+            else {
+                return;
+            };
+            if let Ok(watcher) = install_active_watcher(app, trusted_root, state) {
+                recovery_watchers
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(watcher);
+            }
+        }))
     };
 
+    Ok(Some(UsageWatcher {
+        _watchers: watchers,
+        recovery_task,
+    }))
+}
+
+async fn wait_for_sessions_root(
+    root: PathBuf,
+    retry_delay: Duration,
+) -> Result<Option<TrustedSessionsRoot>, UsageWatcherError> {
+    loop {
+        if let Some(trusted) = TrustedSessionsRoot::open(&root)? {
+            return Ok(Some(trusted));
+        }
+        tokio::time::sleep(retry_delay).await;
+    }
+}
+
+fn install_active_watcher(
+    app: AppHandle,
+    trusted_root: TrustedSessionsRoot,
+    state: UsageState,
+) -> Result<RecommendedWatcher, UsageWatcherError> {
     let pending_paths = Arc::new(Mutex::new(HashSet::new()));
     let callback_paths = Arc::clone(&pending_paths);
     let (sender, receiver) = mpsc::channel(EVENT_SIGNAL_CAPACITY);
@@ -160,8 +227,10 @@ pub fn start_watcher(
         .watch(&trusted_root.watch_path, RecursiveMode::Recursive)
         .map_err(|_| UsageWatcherError::Watch)?;
 
-    if let Some(snapshot) = initial_snapshot_from_trusted(&trusted_root)? {
-        tauri::async_runtime::block_on(state.replace_if_newer(snapshot));
+    if let Some(snapshot) =
+        tauri::async_runtime::block_on(seed_initial_state(&trusted_root, &state))?
+    {
+        let _ = app.emit(SNAPSHOT_EVENT, snapshot);
     }
 
     tauri::async_runtime::spawn(watch_events(
@@ -171,9 +240,7 @@ pub fn start_watcher(
         pending_paths,
         receiver,
     ));
-    Ok(Some(UsageWatcher {
-        _watcher: Mutex::new(watcher),
-    }))
+    Ok(watcher)
 }
 
 fn sessions_root_exists(root: &Path) -> Result<bool, UsageWatcherError> {
@@ -439,6 +506,33 @@ mod tests {
             .unwrap()
             .is_none());
         assert_eq!(DEBOUNCE_DELAY.as_millis(), 150);
+    }
+
+    #[tokio::test]
+    async fn missing_sessions_directory_is_detected_after_creation() {
+        let temp = tempfile::tempdir().unwrap();
+        let sessions = temp.path().join(".codex/sessions");
+        let waiting = tokio::spawn(super::wait_for_sessions_root(
+            sessions.clone(),
+            Duration::from_millis(10),
+        ));
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        fs::create_dir_all(&sessions).unwrap();
+        let trusted = waiting.await.unwrap().unwrap();
+        assert!(trusted.is_some());
+    }
+
+    #[tokio::test]
+    async fn recovered_root_seeds_state_from_existing_session() {
+        let temp = tempfile::tempdir().unwrap();
+        let sessions = temp.path().join(".codex/sessions");
+        let session = sessions.join("existing.jsonl");
+        write_snapshot(&session, "2026-07-19T00:05:00Z", 300);
+        let trusted = TrustedSessionsRoot::open(&sessions).unwrap().unwrap();
+        let state = UsageState::default();
+        let seeded = super::seed_initial_state(&trusted, &state).await.unwrap();
+        assert_eq!(seeded.unwrap().observed_at, 1_784_419_500);
+        assert_eq!(state.current().await.unwrap().observed_at, 1_784_419_500);
     }
 
     fn write_snapshot(path: &Path, timestamp: &str, total_tokens: u64) {

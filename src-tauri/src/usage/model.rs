@@ -87,4 +87,13 @@ mod tests {
         ]);
         assert_eq!(snapshot.most_constrained_window().unwrap().id, "secondary");
     }
+
+    #[test]
+    fn equally_constrained_windows_choose_the_earliest_reset() {
+        let snapshot = UsageSnapshot::for_test(vec![
+            AllowanceWindow::for_test("later", 300, 20.0, 3_000),
+            AllowanceWindow::for_test("earlier", 10_080, 20.0, 2_000),
+        ]);
+        assert_eq!(snapshot.most_constrained_window().unwrap().id, "earlier");
+    }
 }

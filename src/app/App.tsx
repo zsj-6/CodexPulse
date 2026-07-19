@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Capsule } from "../components/Capsule";
 import { DetailCard } from "../components/DetailCard";
 import { useAutoCollapse } from "../hooks/useAutoCollapse";
@@ -64,6 +65,21 @@ export default function App() {
       onPointerLeave={onPointerLeave}
       onFocusCapture={autoCollapse.onFocusCapture}
     >
+      <button
+        className="drag-handle"
+        type="button"
+        aria-label="移动悬浮窗"
+        title="拖动悬浮窗"
+        onPointerDown={(event) => {
+          if (event.button === 0 && "__TAURI_INTERNALS__" in globalThis) {
+            void getCurrentWindow().startDragging();
+          } else if (event.button === 0) {
+            void Promise.resolve(getCurrentWindow().startDragging()).catch(() => {});
+          }
+        }}
+      >
+        <span aria-hidden="true">⋮</span>
+      </button>
       <Capsule
         window={constrainedWindow}
         expanded={expanded}
