@@ -82,9 +82,14 @@ fn collect_jsonl_files(root: &Path, candidates: &mut Vec<Candidate>) -> Result<(
 }
 
 fn newest_snapshot_in_file(path: &Path) -> Result<Option<UsageSnapshot>, DiscoveryError> {
+    newest_snapshot_from_open_file(File::open(path)?)
+}
+
+pub(crate) fn newest_snapshot_from_open_file(
+    mut file: File,
+) -> Result<Option<UsageSnapshot>, DiscoveryError> {
     const CHUNK_SIZE: usize = 8 * 1024;
 
-    let mut file = File::open(path)?;
     let mut position = file.metadata()?.len();
     let mut chunk = [0_u8; CHUNK_SIZE];
     let mut reversed_line = Vec::new();

@@ -1,22 +1,83 @@
 use std::{
     collections::HashSet,
     fs,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
 
+use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
+use cap_std::{ambient_authority, fs::OpenOptions};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use tauri::{AppHandle, Emitter};
 use tokio::sync::{mpsc, RwLock};
 
 use super::{
-    discovery::{newest_snapshot, recent_jsonl_files, DEFAULT_DISCOVERY_LIMIT},
+    discovery::{newest_snapshot_from_open_file, recent_jsonl_files, DEFAULT_DISCOVERY_LIMIT},
     model::UsageSnapshot,
 };
 
 pub const SNAPSHOT_EVENT: &str = "usage://snapshot";
 pub const DEBOUNCE_DELAY: Duration = Duration::from_millis(150);
+pub const MAX_REFRESH_LATENCY: Duration = Duration::from_secs(1);
+const EVENT_SIGNAL_CAPACITY: usize = 1;
+
+pub struct TrustedSessionsRoot {
+    requested_path: PathBuf,
+    watch_path: PathBuf,
+    directory: cap_std::fs::Dir,
+}
+
+impl TrustedSessionsRoot {
+    pub fn open(root: &Path) -> Result<Option<Self>, UsageWatcherError> {
+        if !sessions_root_exists(root)? {
+            return Ok(None);
+        }
+        let watch_path = root.canonicalize().map_err(|_| UsageWatcherError::Access)?;
+        let directory = cap_std::fs::Dir::open_ambient_dir(&watch_path, ambient_authority())
+            .map_err(|_| UsageWatcherError::Access)?;
+        Ok(Some(Self {
+            requested_path: root.to_owned(),
+            watch_path,
+            directory,
+        }))
+    }
+
+    fn open_jsonl(&self, event_path: &Path) -> Option<std::fs::File> {
+        if event_path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            != Some("jsonl")
+        {
+            return None;
+        }
+        let relative = event_path
+            .strip_prefix(&self.watch_path)
+            .or_else(|_| event_path.strip_prefix(&self.requested_path))
+            .ok()?;
+        let mut components = relative.components().peekable();
+        let mut directory = self.directory.try_clone().ok()?;
+
+        while let Some(component) = components.next() {
+            let Component::Normal(name) = component else {
+                return None;
+            };
+            if components.peek().is_some() {
+                directory = directory.open_dir_nofollow(name).ok()?;
+                continue;
+            }
+
+            let mut options = OpenOptions::new();
+            options.read(true).follow(FollowSymlinks::No);
+            let file = directory.open_with(name, &options).ok()?;
+            if !file.metadata().ok()?.is_file() {
+                return None;
+            }
+            return Some(file.into_std());
+        }
+        None
+    }
+}
 
 #[derive(Clone, Default)]
 pub struct UsageState(pub Arc<RwLock<Option<UsageSnapshot>>>);
@@ -56,13 +117,21 @@ pub struct UsageWatcher {
 }
 
 pub fn initial_snapshot(root: &Path) -> Result<Option<UsageSnapshot>, UsageWatcherError> {
-    if !sessions_root_exists(root)? {
+    let Some(trusted_root) = TrustedSessionsRoot::open(root)? else {
         return Ok(None);
-    }
+    };
 
-    let files =
-        recent_jsonl_files(root, DEFAULT_DISCOVERY_LIMIT).map_err(|_| UsageWatcherError::Access)?;
-    newest_snapshot(&files).map_err(|_| UsageWatcherError::Access)
+    initial_snapshot_from_trusted(&trusted_root)
+}
+
+fn initial_snapshot_from_trusted(
+    root: &TrustedSessionsRoot,
+) -> Result<Option<UsageSnapshot>, UsageWatcherError> {
+    let files = recent_jsonl_files(&root.watch_path, DEFAULT_DISCOVERY_LIMIT)
+        .map_err(|_| UsageWatcherError::Access)?;
+    Ok(files
+        .iter()
+        .find_map(|path| snapshot_from_changed_file(root, path)))
 }
 
 pub fn start_watcher(
@@ -70,22 +139,38 @@ pub fn start_watcher(
     root: PathBuf,
     state: UsageState,
 ) -> Result<Option<UsageWatcher>, UsageWatcherError> {
-    if !sessions_root_exists(&root)? {
+    let Some(trusted_root) = TrustedSessionsRoot::open(&root)? else {
         return Ok(None);
-    }
+    };
 
-    let (sender, receiver) = mpsc::unbounded_channel();
+    let pending_paths = Arc::new(Mutex::new(HashSet::new()));
+    let callback_paths = Arc::clone(&pending_paths);
+    let (sender, receiver) = mpsc::channel(EVENT_SIGNAL_CAPACITY);
     let mut watcher = notify::recommended_watcher(move |result: notify::Result<Event>| {
         if let Ok(event) = result {
-            let _ = sender.send(event.paths);
+            callback_paths
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .extend(event.paths);
+            let _ = sender.try_send(());
         }
     })
     .map_err(|_| UsageWatcherError::Watch)?;
     watcher
-        .watch(&root, RecursiveMode::Recursive)
+        .watch(&trusted_root.watch_path, RecursiveMode::Recursive)
         .map_err(|_| UsageWatcherError::Watch)?;
 
-    tauri::async_runtime::spawn(watch_events(app, root, state, receiver));
+    if let Some(snapshot) = initial_snapshot_from_trusted(&trusted_root)? {
+        tauri::async_runtime::block_on(state.replace_if_newer(snapshot));
+    }
+
+    tauri::async_runtime::spawn(watch_events(
+        app,
+        trusted_root,
+        state,
+        pending_paths,
+        receiver,
+    ));
     Ok(Some(UsageWatcher {
         _watcher: Mutex::new(watcher),
     }))
@@ -104,7 +189,7 @@ fn sessions_root_exists(root: &Path) -> Result<bool, UsageWatcherError> {
 
 pub async fn refresh_paths(
     state: &UsageState,
-    root: &Path,
+    root: &TrustedSessionsRoot,
     paths: &[PathBuf],
 ) -> Result<Option<UsageSnapshot>, UsageWatcherError> {
     let mut newest = None;
@@ -130,56 +215,73 @@ pub async fn refresh_paths(
     }
 }
 
-fn snapshot_from_changed_file(root: &Path, path: &Path) -> Option<UsageSnapshot> {
-    if path.extension().and_then(|extension| extension.to_str()) != Some("jsonl") {
-        return None;
-    }
-    let metadata = fs::symlink_metadata(path).ok()?;
-    if !metadata.file_type().is_file() {
-        return None;
-    }
-    let canonical_root = root.canonicalize().ok()?;
-    let canonical_path = path.canonicalize().ok()?;
-    if !canonical_path.starts_with(canonical_root) {
-        return None;
-    }
-    newest_snapshot(&[canonical_path]).ok().flatten()
+fn snapshot_from_changed_file(root: &TrustedSessionsRoot, path: &Path) -> Option<UsageSnapshot> {
+    let file = root.open_jsonl(path)?;
+    newest_snapshot_from_open_file(file).ok().flatten()
 }
 
 async fn watch_events(
     app: AppHandle,
-    root: PathBuf,
+    root: TrustedSessionsRoot,
     state: UsageState,
-    mut receiver: mpsc::UnboundedReceiver<Vec<PathBuf>>,
+    pending_paths: Arc<Mutex<HashSet<PathBuf>>>,
+    mut receiver: mpsc::Receiver<()>,
 ) {
-    while let Some(paths) = receiver.recv().await {
-        let mut pending = paths.into_iter().collect::<HashSet<_>>();
-        let delay = tokio::time::sleep(DEBOUNCE_DELAY);
-        tokio::pin!(delay);
+    while receiver.recv().await.is_some() {
+        let first_event = tokio::time::Instant::now();
+        let mut deadline = debounce_deadline(first_event, first_event);
+        let mut channel_closed = false;
 
         loop {
+            let delay = tokio::time::sleep_until(deadline);
+            tokio::pin!(delay);
             tokio::select! {
-                next = receiver.recv() => {
-                    let Some(paths) = next else { break };
-                    pending.extend(paths);
-                    delay.as_mut().reset(tokio::time::Instant::now() + DEBOUNCE_DELAY);
-                }
+                biased;
                 _ = &mut delay => break,
+                next = receiver.recv() => {
+                    if next.is_none() {
+                        channel_closed = true;
+                        break;
+                    }
+                    deadline = debounce_deadline(first_event, tokio::time::Instant::now());
+                }
             }
         }
 
-        let paths = pending.into_iter().collect::<Vec<_>>();
+        let paths = {
+            let mut pending = pending_paths
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::take(&mut *pending)
+                .into_iter()
+                .collect::<Vec<_>>()
+        };
         if let Ok(Some(snapshot)) = refresh_paths(&state, &root, &paths).await {
             let _ = app.emit(SNAPSHOT_EVENT, snapshot);
+        }
+        if channel_closed {
+            break;
         }
     }
 }
 
+pub fn debounce_deadline(
+    first_event: tokio::time::Instant,
+    last_event: tokio::time::Instant,
+) -> tokio::time::Instant {
+    (last_event + DEBOUNCE_DELAY).min(first_event + MAX_REFRESH_LATENCY)
+}
+
 #[cfg(test)]
 mod tests {
-    use std::{fs, path::Path};
+    use std::{fs, path::Path, time::Duration};
 
-    use super::{initial_snapshot, refresh_paths, UsageState, DEBOUNCE_DELAY};
+    use tokio::time::Instant;
+
+    use super::{
+        debounce_deadline, initial_snapshot, refresh_paths, TrustedSessionsRoot, UsageState,
+        DEBOUNCE_DELAY, MAX_REFRESH_LATENCY,
+    };
     use crate::usage::model::{TokenUsage, UsageSnapshot};
 
     fn snapshot_at(observed_at: i64) -> UsageSnapshot {
@@ -205,16 +307,17 @@ mod tests {
         let sessions = temp.path().join("sessions");
         let session = sessions.join("session.jsonl");
         write_snapshot(&session, "2026-07-19T00:00:20Z", 20);
+        let trusted = TrustedSessionsRoot::open(&sessions).unwrap().unwrap();
         let state = UsageState::default();
         state.replace(snapshot_at(10)).await;
 
-        let refreshed = refresh_paths(&state, &sessions, &[session.clone()])
+        let refreshed = refresh_paths(&state, &trusted, &[session.clone()])
             .await
             .unwrap();
         assert_eq!(refreshed.unwrap().observed_at, 1_784_419_220);
 
         write_snapshot(&session, "2026-07-19T00:00:05Z", 5);
-        assert!(refresh_paths(&state, &sessions, &[session])
+        assert!(refresh_paths(&state, &trusted, &[session])
             .await
             .unwrap()
             .is_none());
@@ -229,9 +332,10 @@ mod tests {
         let note = sessions.join("note.txt");
         write_snapshot(&auth, "2026-07-19T00:01:00Z", 60);
         write_snapshot(&note, "2026-07-19T00:02:00Z", 120);
+        let trusted = TrustedSessionsRoot::open(&sessions).unwrap().unwrap();
         let state = UsageState::default();
 
-        assert!(refresh_paths(&state, &sessions, &[auth, note])
+        assert!(refresh_paths(&state, &trusted, &[auth, note])
             .await
             .unwrap()
             .is_none());
@@ -245,6 +349,7 @@ mod tests {
         fs::create_dir_all(sessions.join("nested")).unwrap();
         let outside = temp.path().join("outside.jsonl");
         write_snapshot(&outside, "2026-07-19T00:03:00Z", 180);
+        let trusted = TrustedSessionsRoot::open(&sessions).unwrap().unwrap();
         let escaping = sessions
             .join("nested")
             .join("..")
@@ -252,11 +357,49 @@ mod tests {
             .join("outside.jsonl");
         let state = UsageState::default();
 
-        assert!(refresh_paths(&state, &sessions, &[escaping])
+        assert!(refresh_paths(&state, &trusted, &[escaping])
             .await
             .unwrap()
             .is_none());
         assert!(state.current().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn refresh_does_not_follow_a_sessions_root_replaced_after_startup() {
+        let temp = tempfile::tempdir().unwrap();
+        let sessions = temp.path().join("sessions");
+        let original = temp.path().join("original-sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        let trusted = TrustedSessionsRoot::open(&sessions).unwrap().unwrap();
+
+        if let Err(error) = fs::rename(&sessions, &original) {
+            #[cfg(windows)]
+            if error.raw_os_error() == Some(32) {
+                return;
+            }
+            panic!("failed to replace sessions root: {error}");
+        }
+        let replacement = sessions.join("session.jsonl");
+        write_snapshot(&replacement, "2026-07-19T00:04:00Z", 240);
+        let state = UsageState::default();
+
+        assert!(refresh_paths(&state, &trusted, &[replacement])
+            .await
+            .unwrap()
+            .is_none());
+        assert!(state.current().await.is_none());
+    }
+
+    #[test]
+    fn continuous_events_cannot_extend_refresh_past_max_latency() {
+        let first_event = Instant::now();
+        let last_event = first_event + Duration::from_millis(900);
+
+        assert_eq!(
+            debounce_deadline(first_event, last_event),
+            first_event + MAX_REFRESH_LATENCY
+        );
+        assert_eq!(DEBOUNCE_DELAY, Duration::from_millis(150));
     }
 
     #[cfg(any(unix, windows))]
@@ -278,9 +421,10 @@ mod tests {
             panic!("failed to create directory symlink: {error}");
         }
 
+        let trusted = TrustedSessionsRoot::open(&sessions).unwrap().unwrap();
         let state = UsageState::default();
         assert!(
-            refresh_paths(&state, &sessions, &[linked.join("session.jsonl")])
+            refresh_paths(&state, &trusted, &[linked.join("session.jsonl")])
                 .await
                 .unwrap()
                 .is_none()

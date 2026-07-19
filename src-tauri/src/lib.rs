@@ -5,7 +5,7 @@ use commands::get_usage_snapshot;
 use tauri::Manager;
 use usage::{
     discovery::session_root,
-    watcher::{initial_snapshot, start_watcher, UsageState, UsageWatcherError},
+    watcher::{start_watcher, UsageState, UsageWatcherError},
 };
 
 // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
@@ -30,9 +30,6 @@ pub fn run() {
             let watcher =
                 start_watcher(app.handle().clone(), sessions.clone(), usage_state.clone())?;
 
-            if let Some(snapshot) = initial_snapshot(&sessions)? {
-                tauri::async_runtime::block_on(usage_state.replace_if_newer(snapshot));
-            }
             if let Some(watcher) = watcher {
                 app.manage(watcher);
             }
