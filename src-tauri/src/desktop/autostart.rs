@@ -30,6 +30,14 @@ impl<R: Runtime> AutostartPort for AppHandle<R> {
 #[error("autostart operation failed")]
 pub struct AutostartError;
 
+pub const AUTOSTART_STARTUP_UNAVAILABLE: &str = "autostart startup state unavailable";
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum StartupAutostartOutcome {
+    Reconciled(AppSettings),
+    Unavailable { diagnostic: &'static str },
+}
+
 pub async fn set_autostart_with(
     port: &impl AutostartPort,
     state: &SettingsState,
@@ -90,6 +98,17 @@ where
                         eprintln!("settings change event could not be published");
                     }
                 }
+            } else {
+                let authoritative = state
+                    .apply_authoritative_autostart(actual)
+                    .await
+                    .map_err(|_| AutostartError)?;
+                if !authoritative.persisted {
+                    eprintln!("autostart truth is pending disk repair");
+                }
+                if publish(authoritative.settings).await.is_err() {
+                    eprintln!("settings change event could not be published");
+                }
             }
             Err(AutostartError)
         }
@@ -116,6 +135,18 @@ pub async fn reconcile_autostart(
     Ok(authoritative.settings)
 }
 
+pub async fn reconcile_autostart_startup(
+    port: &impl AutostartPort,
+    state: &SettingsState,
+) -> StartupAutostartOutcome {
+    match reconcile_autostart(port, state).await {
+        Ok(settings) => StartupAutostartOutcome::Reconciled(settings),
+        Err(_) => StartupAutostartOutcome::Unavailable {
+            diagnostic: AUTOSTART_STARTUP_UNAVAILABLE,
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
@@ -127,6 +158,7 @@ mod tests {
     #[derive(Default)]
     struct FakeAutostart {
         enabled: Mutex<bool>,
+        fail_query: bool,
         fail_enable: bool,
         fail_disable: bool,
         calls: Mutex<Vec<&'static str>>,
@@ -154,11 +186,21 @@ mod tests {
                 ..Self::default()
             }
         }
+
+        fn failing_query() -> Self {
+            Self {
+                fail_query: true,
+                ..Self::default()
+            }
+        }
     }
 
     impl AutostartPort for FakeAutostart {
         fn is_enabled(&self) -> Result<bool, ()> {
             self.calls.lock().unwrap().push("is_enabled");
+            if self.fail_query {
+                return Err(());
+            }
             Ok(*self.enabled.lock().unwrap())
         }
 
@@ -206,6 +248,73 @@ mod tests {
         reconcile_autostart(&port, &state).await.unwrap();
 
         assert!(state.get().await.desktop.autostart);
+    }
+
+    #[tokio::test]
+    async fn startup_query_failure_is_nonfatal_and_reports_fixed_unavailable_diagnostic() {
+        let port = FakeAutostart::failing_query();
+        let state = settings_state().await;
+
+        let outcome = reconcile_autostart_startup(&port, &state).await;
+
+        assert_eq!(
+            outcome,
+            StartupAutostartOutcome::Unavailable {
+                diagnostic: "autostart startup state unavailable",
+            }
+        );
+        assert_eq!(state.get().await.revision, 0);
+    }
+
+    #[tokio::test]
+    async fn matching_enabled_system_truth_wins_in_memory_when_store_save_fails() {
+        let port = FakeAutostart::enabled();
+        let backend = Arc::new(MemorySettingsStore::default());
+        let state = SettingsState::new(backend.clone()).await.unwrap();
+        backend.fail_saves();
+        let published = Arc::new(Mutex::new(Vec::new()));
+
+        let result = set_autostart_and_publish(&port, &state, true, {
+            let published = published.clone();
+            move |settings| async move {
+                published.lock().unwrap().push(settings.clone());
+                Ok(())
+            }
+        })
+        .await;
+
+        assert_eq!(result, Err(AutostartError));
+        let current = state.get().await;
+        assert!(current.desktop.autostart);
+        assert_eq!(current.revision, 1);
+        assert_eq!(*published.lock().unwrap(), vec![current]);
+        assert_eq!(*port.calls.lock().unwrap(), vec!["is_enabled"]);
+    }
+
+    #[tokio::test]
+    async fn matching_disabled_system_truth_wins_in_memory_when_store_save_fails() {
+        let port = FakeAutostart::default();
+        let backend = Arc::new(MemorySettingsStore::default());
+        let state = SettingsState::new(backend.clone()).await.unwrap();
+        state.update_autostart(true).await.unwrap();
+        backend.fail_saves();
+        let published = Arc::new(Mutex::new(Vec::new()));
+
+        let result = set_autostart_and_publish(&port, &state, false, {
+            let published = published.clone();
+            move |settings| async move {
+                published.lock().unwrap().push(settings.clone());
+                Ok(())
+            }
+        })
+        .await;
+
+        assert_eq!(result, Err(AutostartError));
+        let current = state.get().await;
+        assert!(!current.desktop.autostart);
+        assert_eq!(current.revision, 2);
+        assert_eq!(*published.lock().unwrap(), vec![current]);
+        assert_eq!(*port.calls.lock().unwrap(), vec!["is_enabled"]);
     }
 
     #[tokio::test]

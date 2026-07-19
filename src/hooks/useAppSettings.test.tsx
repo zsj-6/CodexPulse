@@ -295,21 +295,12 @@ describe("useAppSettings", () => {
       scaleRequest = result.current.updateAppearance({ scale: 1.5 });
     });
 
-    expect(invoke).toHaveBeenNthCalledWith(2, "update_appearance", {
-      accent: "#FFFFFF",
-      scale: 1.25,
-    });
-    expect(invoke).toHaveBeenNthCalledWith(3, "update_appearance", {
+    await waitFor(() => expect(invoke).toHaveBeenNthCalledWith(2, "update_appearance", {
       accent: "#FFFFFF",
       scale: 1.5,
-    });
+    }));
+    expect(invoke).toHaveBeenCalledTimes(2);
 
-    scaleUpdate.resolve({
-      ...NATIVE_SETTINGS,
-      revision: 4,
-      appearance: { accent: "#FFFFFF", scale: 1.5 },
-    });
-    await act(() => scaleRequest);
     accentUpdate.resolve({
       ...NATIVE_SETTINGS,
       revision: 3,
@@ -317,10 +308,87 @@ describe("useAppSettings", () => {
     });
     await act(() => accentRequest);
 
+    await waitFor(() => expect(invoke).toHaveBeenNthCalledWith(3, "update_appearance", {
+      accent: "#FFFFFF",
+      scale: 1.5,
+    }));
+
+    scaleUpdate.resolve({
+      ...NATIVE_SETTINGS,
+      revision: 4,
+      appearance: { accent: "#FFFFFF", scale: 1.5 },
+    });
+    await act(() => scaleRequest);
+
     expect(result.current.settings.appearance).toEqual({ accent: "#FFFFFF", scale: 1.5 });
   });
 
-  it("does not let an older same-field request replace a newer successful draft", async () => {
+  it("serializes rapid appearance writes so native execution cannot reverse user intent", async () => {
+    const accentUpdate = deferred<AppSettings>();
+    const scaleUpdate = deferred<AppSettings>();
+    const nextUpdate = deferred<AppSettings>();
+    const updates = [accentUpdate, scaleUpdate, nextUpdate];
+    let updateCall = 0;
+    listen.mockResolvedValue(vi.fn());
+    invoke.mockImplementation((command) => {
+      if (command === "get_settings") return Promise.resolve(NATIVE_SETTINGS);
+      if (command === "update_appearance") {
+        const update = updates[updateCall];
+        updateCall += 1;
+        return update.promise;
+      }
+      throw new Error(`Unexpected command: ${command}`);
+    });
+    const { result } = renderHook(() => useAppSettings());
+    await waitFor(() => expect(result.current.settings).toEqual(NATIVE_SETTINGS));
+
+    let accentRequest!: Promise<void>;
+    let scaleRequest!: Promise<void>;
+    act(() => {
+      accentRequest = result.current.updateAppearance({ accent: "#FFFFFF" });
+      scaleRequest = result.current.updateAppearance({ scale: 1.5 });
+    });
+
+    await waitFor(() => expect(invoke).toHaveBeenCalledTimes(2));
+    scaleUpdate.resolve({
+      ...NATIVE_SETTINGS,
+      revision: 4,
+      appearance: { accent: "#FFFFFF", scale: 1.5 },
+    });
+    accentUpdate.resolve({
+      ...NATIVE_SETTINGS,
+      revision: 3,
+      appearance: { accent: "#FFFFFF", scale: 1.25 },
+    });
+    await act(() => accentRequest);
+
+    await waitFor(() => expect(invoke).toHaveBeenCalledTimes(3));
+    expect(invoke).toHaveBeenNthCalledWith(3, "update_appearance", {
+      accent: "#FFFFFF",
+      scale: 1.5,
+    });
+    await act(() => scaleRequest);
+
+    let nextRequest!: Promise<void>;
+    act(() => {
+      nextRequest = result.current.updateAppearance({ accent: "#111111" });
+    });
+    await waitFor(() => expect(invoke).toHaveBeenCalledTimes(4));
+    expect(invoke).toHaveBeenNthCalledWith(4, "update_appearance", {
+      accent: "#111111",
+      scale: 1.5,
+    });
+    nextUpdate.resolve({
+      ...NATIVE_SETTINGS,
+      revision: 5,
+      appearance: { accent: "#111111", scale: 1.5 },
+    });
+    await act(() => nextRequest);
+
+    expect(result.current.settings.appearance).toEqual({ accent: "#111111", scale: 1.5 });
+  });
+
+  it("serializes same-field requests and keeps the newest successful draft", async () => {
     const firstAccent = deferred<AppSettings>();
     const latestAccent = deferred<AppSettings>();
     const scaleUpdate = deferred<AppSettings>();
@@ -345,6 +413,13 @@ describe("useAppSettings", () => {
       firstRequest = result.current.updateAppearance({ accent: "#111111" });
       latestRequest = result.current.updateAppearance({ accent: "#222222" });
     });
+    firstAccent.resolve({
+      ...NATIVE_SETTINGS,
+      revision: 3,
+      appearance: { accent: "#111111", scale: 1.25 },
+    });
+    await act(() => firstRequest);
+    await waitFor(() => expect(invoke).toHaveBeenCalledTimes(3));
     latestAccent.resolve({
       ...NATIVE_SETTINGS,
       revision: 4,
@@ -356,25 +431,20 @@ describe("useAppSettings", () => {
     act(() => {
       scaleRequest = result.current.updateAppearance({ scale: 1.5 });
     });
-    expect(invoke).toHaveBeenNthCalledWith(4, "update_appearance", {
+    await waitFor(() => expect(invoke).toHaveBeenNthCalledWith(4, "update_appearance", {
       accent: "#222222",
       scale: 1.5,
-    });
+    }));
 
     scaleUpdate.resolve({
       ...NATIVE_SETTINGS,
       revision: 5,
       appearance: { accent: "#222222", scale: 1.5 },
     });
-    firstAccent.resolve({
-      ...NATIVE_SETTINGS,
-      revision: 3,
-      appearance: { accent: "#111111", scale: 1.25 },
-    });
-    await act(() => Promise.all([firstRequest, scaleRequest]));
+    await act(() => scaleRequest);
   });
 
-  it("does not let a stale success clear the latest update failure", async () => {
+  it("reports the latest queued update failure after an earlier success", async () => {
     const first = deferred<AppSettings>();
     const latest = deferred<AppSettings>();
     let updateCall = 0;
@@ -396,19 +466,19 @@ describe("useAppSettings", () => {
       firstRequest = result.current.updateAppearance({ accent: "#FFFFFF" });
       latestRequest = result.current.updateAppearance({ scale: 1.5 });
     });
-    latest.reject(new Error("latest private failure"));
-    await act(() => latestRequest);
     first.resolve({
       ...NATIVE_SETTINGS,
       revision: 3,
       appearance: { accent: "#FFFFFF", scale: 1.25 },
     });
     await act(() => firstRequest);
+    latest.reject(new Error("latest private failure"));
+    await act(() => latestRequest);
 
     expect(result.current.error).toBe("设置无法保存，请重试。");
   });
 
-  it("does not let a stale failure replace the latest update success", async () => {
+  it("continues the queue after an earlier failure and keeps the latest success", async () => {
     const first = deferred<AppSettings>();
     const latest = deferred<AppSettings>();
     let updateCall = 0;
@@ -430,14 +500,14 @@ describe("useAppSettings", () => {
       firstRequest = result.current.updateAppearance({ accent: "#FFFFFF" });
       latestRequest = result.current.updateAppearance({ scale: 1.5 });
     });
+    first.reject(new Error("earlier private failure"));
+    await act(() => firstRequest);
     latest.resolve({
       ...NATIVE_SETTINGS,
       revision: 3,
       appearance: { accent: "#FFFFFF", scale: 1.5 },
     });
     await act(() => latestRequest);
-    first.reject(new Error("stale private failure"));
-    await act(() => firstRequest);
 
     expect(result.current.error).toBeNull();
   });
