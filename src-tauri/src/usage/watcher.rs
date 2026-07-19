@@ -1,13 +1,10 @@
 use std::{
     collections::HashSet,
-    fs,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
 
-use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
-use cap_std::{ambient_authority, fs::OpenOptions};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use tauri::{AppHandle, Emitter};
 use tokio::sync::{mpsc, RwLock};
@@ -16,68 +13,12 @@ use super::{
     discovery::{newest_snapshot_from_open_file, recent_jsonl_files, DEFAULT_DISCOVERY_LIMIT},
     model::UsageSnapshot,
 };
+pub use crate::security::TrustedSessionsRoot;
 
 pub const SNAPSHOT_EVENT: &str = "usage://snapshot";
 pub const DEBOUNCE_DELAY: Duration = Duration::from_millis(150);
 pub const MAX_REFRESH_LATENCY: Duration = Duration::from_secs(1);
 const EVENT_SIGNAL_CAPACITY: usize = 1;
-
-pub struct TrustedSessionsRoot {
-    requested_path: PathBuf,
-    watch_path: PathBuf,
-    directory: cap_std::fs::Dir,
-}
-
-impl TrustedSessionsRoot {
-    pub fn open(root: &Path) -> Result<Option<Self>, UsageWatcherError> {
-        if !sessions_root_exists(root)? {
-            return Ok(None);
-        }
-        let watch_path = root.canonicalize().map_err(|_| UsageWatcherError::Access)?;
-        let directory = cap_std::fs::Dir::open_ambient_dir(&watch_path, ambient_authority())
-            .map_err(|_| UsageWatcherError::Access)?;
-        Ok(Some(Self {
-            requested_path: root.to_owned(),
-            watch_path,
-            directory,
-        }))
-    }
-
-    fn open_jsonl(&self, event_path: &Path) -> Option<std::fs::File> {
-        if event_path
-            .extension()
-            .and_then(|extension| extension.to_str())
-            != Some("jsonl")
-        {
-            return None;
-        }
-        let relative = event_path
-            .strip_prefix(&self.watch_path)
-            .or_else(|_| event_path.strip_prefix(&self.requested_path))
-            .ok()?;
-        let mut components = relative.components().peekable();
-        let mut directory = self.directory.try_clone().ok()?;
-
-        while let Some(component) = components.next() {
-            let Component::Normal(name) = component else {
-                return None;
-            };
-            if components.peek().is_some() {
-                directory = directory.open_dir_nofollow(name).ok()?;
-                continue;
-            }
-
-            let mut options = OpenOptions::new();
-            options.read(true).follow(FollowSymlinks::No);
-            let file = directory.open_with(name, &options).ok()?;
-            if !file.metadata().ok()?.is_file() {
-                return None;
-            }
-            return Some(file.into_std());
-        }
-        None
-    }
-}
 
 #[derive(Clone, Default)]
 pub struct UsageState(pub Arc<RwLock<Option<UsageSnapshot>>>);
@@ -126,7 +67,9 @@ impl Drop for UsageWatcher {
 }
 
 pub fn initial_snapshot(root: &Path) -> Result<Option<UsageSnapshot>, UsageWatcherError> {
-    let Some(trusted_root) = TrustedSessionsRoot::open(root)? else {
+    let Some(trusted_root) =
+        TrustedSessionsRoot::open(root).map_err(|_| UsageWatcherError::Access)?
+    else {
         return Ok(None);
     };
 
@@ -235,17 +178,6 @@ async fn install_active_watcher(
         receiver,
     ));
     Ok(watcher)
-}
-
-fn sessions_root_exists(root: &Path) -> Result<bool, UsageWatcherError> {
-    match fs::symlink_metadata(root) {
-        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
-            Err(UsageWatcherError::Access)
-        }
-        Ok(_) => Ok(true),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(_) => Err(UsageWatcherError::Access),
-    }
 }
 
 pub async fn refresh_paths(
@@ -380,7 +312,7 @@ mod tests {
         let state = UsageState::default();
         state.replace(snapshot_at(10)).await;
 
-        let refreshed = refresh_paths(&state, &trusted, &[session.clone()])
+        let refreshed = refresh_paths(&state, &trusted, std::slice::from_ref(&session))
             .await
             .unwrap();
         assert_eq!(refreshed.unwrap().observed_at, 1_784_419_220);
