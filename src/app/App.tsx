@@ -3,6 +3,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Capsule } from "../components/Capsule";
 import { DetailCard } from "../components/DetailCard";
 import { useAutoCollapse } from "../hooks/useAutoCollapse";
+import { useAppSettings } from "../hooks/useAppSettings";
 import { useUsageSnapshot } from "../hooks/useUsageSnapshot";
 import { resizeCapsuleWindow } from "../hooks/windowSizing";
 import { selectConstrainedWindow } from "../model/usage";
@@ -10,15 +11,14 @@ import {
   clampScale,
   contrastForeground,
   isValidAccent,
-  loadPreferences,
-  savePreferences,
 } from "./preferences";
 import "./App.css";
 
 export default function App() {
   const snapshot = useUsageSnapshot();
+  const { settings, updateAppearance, error } = useAppSettings();
   const [expanded, setExpanded] = useState(false);
-  const [preferences, setPreferences] = useState(loadPreferences);
+  const preferences = settings.appearance;
   const collapse = useCallback(() => setExpanded(false), []);
   const autoCollapse = useAutoCollapse({ delayMs: 1000, enabled: expanded, onCollapse: collapse });
   const constrainedWindow = snapshot ? selectConstrainedWindow(snapshot.windows) : undefined;
@@ -29,7 +29,6 @@ export default function App() {
     root.style.setProperty("--accent", preferences.accent);
     root.style.setProperty("--surface", preferences.accent);
     root.style.setProperty("--text", contrastForeground(preferences.accent));
-    savePreferences(preferences);
   }, [preferences]);
 
   useEffect(() => {
@@ -96,7 +95,7 @@ export default function App() {
               value={preferences.accent}
               onChange={(event) => {
                 const accent = event.currentTarget.value.toUpperCase();
-                if (isValidAccent(accent)) setPreferences((value) => ({ ...value, accent }));
+                if (isValidAccent(accent)) void updateAppearance({ ...preferences, accent });
               }}
             />
           </label>
@@ -111,10 +110,11 @@ export default function App() {
               value={Math.round(preferences.scale * 100)}
               onChange={(event) => {
                 const scale = clampScale(Number(event.currentTarget.value) / 100);
-                setPreferences((value) => ({ ...value, scale }));
+                void updateAppearance({ ...preferences, scale });
               }}
             />
           </label>
+          {error ? <p role="status">{error}</p> : null}
         </section>
       ) : null}
     </main>

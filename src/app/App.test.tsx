@@ -1,14 +1,27 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { useAppSettings } from "../hooks/useAppSettings";
 import type { UsageSnapshot } from "../model/usage";
+import type { AppSettings } from "../model/settings";
 import { useUsageSnapshot } from "../hooks/useUsageSnapshot";
 import App from "./App";
 
 vi.mock("../hooks/useUsageSnapshot", () => ({ useUsageSnapshot: vi.fn() }));
+vi.mock("../hooks/useAppSettings", () => ({ useAppSettings: vi.fn() }));
 const startDragging = vi.fn();
 vi.mock("@tauri-apps/api/window", () => ({ getCurrentWindow: () => ({ startDragging }) }));
 const mockUseUsageSnapshot = vi.mocked(useUsageSnapshot);
+const mockUseAppSettings = vi.mocked(useAppSettings);
+const updateAppearance = vi.fn();
+
+const SETTINGS: AppSettings = {
+  schemaVersion: 1,
+  revision: 1,
+  appearance: { accent: "#818CF8", scale: 1 },
+  desktop: { autostart: false, windowPosition: null },
+  migrations: { localStorageAppearance: true },
+};
 
 const DUAL_WINDOW_SNAPSHOT: UsageSnapshot = {
   windows: [
@@ -24,6 +37,8 @@ describe("App", () => {
   beforeEach(() => {
     localStorage.clear();
     mockUseUsageSnapshot.mockReset();
+    updateAppearance.mockReset();
+    mockUseAppSettings.mockReturnValue({ settings: SETTINGS, updateAppearance, error: null });
   });
 
   afterEach(() => {
@@ -124,14 +139,30 @@ describe("App", () => {
     expect(screen.getByRole("complementary", { name: "Codex 额度详情" })).toBeInTheDocument();
   });
 
-  it("validates and persists accent and scale controls", () => {
+  it("derives appearance from native settings and sends validated control updates", () => {
     mockUseUsageSnapshot.mockReturnValue(DUAL_WINDOW_SNAPSHOT);
     render(<App />);
     fireEvent.click(screen.getByRole("button", { name: "展开额度详情" }));
     fireEvent.change(screen.getByLabelText("Accent color"), { target: { value: "#12ABEF" } });
     fireEvent.change(screen.getByLabelText("Interface scale"), { target: { value: "125" } });
-    expect(document.documentElement.style.getPropertyValue("--accent")).toBe("#12ABEF");
-    expect(document.documentElement.style.getPropertyValue("--ui-scale")).toBe("1.25");
-    expect(JSON.parse(localStorage.getItem("codex-pulse.appearance") ?? "{}")).toEqual({ accent: "#12ABEF", scale: 1.25 });
+    expect(document.documentElement.style.getPropertyValue("--accent")).toBe("#818CF8");
+    expect(document.documentElement.style.getPropertyValue("--ui-scale")).toBe("1");
+    expect(updateAppearance).toHaveBeenNthCalledWith(1, { accent: "#12ABEF", scale: 1 });
+    expect(updateAppearance).toHaveBeenNthCalledWith(2, { accent: "#818CF8", scale: 1.25 });
+    expect(localStorage.getItem("codex-pulse.appearance")).toBeNull();
+  });
+
+  it("shows only the fixed non-sensitive native settings failure", () => {
+    mockUseUsageSnapshot.mockReturnValue(DUAL_WINDOW_SNAPSHOT);
+    mockUseAppSettings.mockReturnValue({
+      settings: SETTINGS,
+      updateAppearance,
+      error: "设置无法保存，请重试。",
+    });
+
+    render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: "展开额度详情" }));
+
+    expect(screen.getByText("设置无法保存，请重试。")).toHaveAttribute("role", "status");
   });
 });

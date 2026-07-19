@@ -5,7 +5,6 @@ import {
   contrastForeground,
   isValidAccent,
   loadPreferences,
-  savePreferences,
 } from "./preferences";
 
 describe("appearance preferences", () => {
@@ -25,8 +24,8 @@ describe("appearance preferences", () => {
     expect(isValidAccent("#12ABEG")).toBe(false);
   });
 
-  it("persists and reloads valid local preferences", () => {
-    savePreferences({ accent: "#12ABEF", scale: 1.25 });
+  it("parses and normalizes valid legacy preferences for migration", () => {
+    localStorage.setItem("codex-pulse.appearance", JSON.stringify({ accent: "#12abef", scale: 1.25 }));
     expect(loadPreferences()).toEqual({ accent: "#12ABEF", scale: 1.25 });
   });
 
