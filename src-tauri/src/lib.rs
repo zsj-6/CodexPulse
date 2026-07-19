@@ -5,7 +5,6 @@ pub mod usage;
 use commands::get_usage_snapshot;
 use settings::{
     commands::{get_settings, migrate_legacy_appearance, update_appearance},
-    store::SettingsStore,
     SettingsState, TauriSettingsStore,
 };
 use std::sync::Arc;
@@ -35,14 +34,9 @@ pub fn run() {
                 .build()
                 .map_err(|_| "settings store unavailable")?;
             let backend = Arc::new(TauriSettingsStore::new(store));
-            let needs_initial_save = backend.load().ok().flatten().is_none();
             let settings_state =
                 tauri::async_runtime::block_on(SettingsState::new(backend.clone()))
                     .map_err(|_| "settings state unavailable")?;
-            if needs_initial_save {
-                let defaults = tauri::async_runtime::block_on(settings_state.get());
-                let _ = backend.save(&defaults);
-            }
             app.manage(settings_state);
 
             let sessions = app

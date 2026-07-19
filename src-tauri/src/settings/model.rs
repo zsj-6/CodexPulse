@@ -16,6 +16,40 @@ mod tests {
         assert!(value.desktop.autostart);
         assert!(!value.migrations.local_storage_appearance);
     }
+
+    #[test]
+    fn missing_fields_deserialize_to_defaults_and_serialize_as_camel_case() {
+        let value = AppSettings::from_value(serde_json::json!({
+            "schemaVersion": 1,
+            "appearance": { "accent": "#abcdef" }
+        }));
+
+        assert_eq!(value.revision, 0);
+        assert_eq!(value.appearance.scale, 1.0);
+        assert_eq!(value.desktop, DesktopSettings::default());
+        assert_eq!(value.migrations, MigrationState::default());
+        let serialized = serde_json::to_value(value).unwrap();
+        assert_eq!(serialized["schemaVersion"], 1);
+        assert!(serialized.get("schema_version").is_none());
+        assert!(serialized["desktop"].get("windowPosition").is_some());
+        assert!(serialized["migrations"]
+            .get("localStorageAppearance")
+            .is_some());
+    }
+
+    #[test]
+    fn nonfinite_window_position_is_dropped() {
+        let mut value = AppSettings::default();
+        value.desktop.window_position = Some(SavedWindowPosition {
+            monitor_name: "DISPLAY1".to_owned(),
+            x: f64::INFINITY,
+            y: 20.0,
+        });
+
+        value.sanitize();
+
+        assert!(value.desktop.window_position.is_none());
+    }
 }
 
 use serde::{Deserialize, Serialize};
