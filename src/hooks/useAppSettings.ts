@@ -7,6 +7,7 @@ import type { AppSettings } from "../model/settings";
 
 export const SETTINGS_ERROR = "设置无法保存，请重试。";
 export const AUTOSTART_ERROR = "开机启动设置失败，请重试。";
+const AUTOSTART_FAILED_EVENT = "autostart://failed";
 
 const DEFAULT_SETTINGS: AppSettings = {
   schemaVersion: 1,
@@ -69,19 +70,41 @@ export function useAppSettings(): {
     setSettings(candidate);
   }, [reconcileDraft]);
 
+  const reportNativeAutostartFailure = useCallback(() => {
+    const token = nextUpdateTokenRef.current + 1;
+    nextUpdateTokenRef.current = token;
+    latestAutostartTokenRef.current = token;
+    setAutostartError({ message: AUTOSTART_ERROR, token });
+  }, []);
+
   useEffect(() => {
     mountedRef.current = true;
     let disposed = false;
-    let unlisten: (() => void) | undefined;
+    const unlisteners = new Set<() => void>();
 
-    void listen<AppSettings>("settings://changed", (event) => {
-      if (!disposed) applyIfNewer(event.payload);
-    }).then(async (stopListening) => {
-      if (disposed) {
-        stopListening();
-        return;
+    const register = async (subscription: Promise<() => void>) => {
+      try {
+        const stopListening = await subscription;
+        if (disposed) {
+          stopListening();
+          return false;
+        }
+        unlisteners.add(stopListening);
+        return true;
+      } catch {
+        return false;
       }
-      unlisten = stopListening;
+    };
+
+    const settingsListener = register(listen<AppSettings>("settings://changed", (event) => {
+      if (!disposed) applyIfNewer(event.payload);
+    }));
+    const autostartFailureListener = register(listen(AUTOSTART_FAILED_EVENT, () => {
+      if (!disposed) reportNativeAutostartFailure();
+    }));
+
+    void Promise.all([settingsListener, autostartFailureListener]).then(async ([settingsReady]) => {
+      if (disposed || !settingsReady) return;
 
       const loaded = await invoke<AppSettings>("get_settings");
       if (disposed) return;
@@ -107,9 +130,10 @@ export function useAppSettings(): {
     return () => {
       disposed = true;
       mountedRef.current = false;
-      unlisten?.();
+      for (const unlisten of unlisteners) unlisten();
+      unlisteners.clear();
     };
-  }, [applyIfNewer]);
+  }, [applyIfNewer, reportNativeAutostartFailure]);
 
   const updateAppearance = useCallback(async (patch: Partial<AppearancePreferences>) => {
     const token = nextUpdateTokenRef.current + 1;

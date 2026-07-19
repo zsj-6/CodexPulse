@@ -38,13 +38,15 @@ function deferred<T>() {
 }
 
 describe("useAppSettings", () => {
-  let eventHandler: ((event: Event<AppSettings>) => void) | undefined;
+  let settingsEventHandler: ((event: Event<AppSettings>) => void) | undefined;
+  let autostartFailureHandler: ((event: Event<void>) => void) | undefined;
 
   beforeEach(() => {
     localStorage.clear();
     invoke.mockReset();
     listen.mockReset();
-    eventHandler = undefined;
+    settingsEventHandler = undefined;
+    autostartFailureHandler = undefined;
   });
 
   afterEach(cleanup);
@@ -52,9 +54,13 @@ describe("useAppSettings", () => {
   it("subscribes before loading and applies only newer native settings", async () => {
     const listener = deferred<UnlistenFn>();
     const getSettings = deferred<AppSettings>();
-    listen.mockImplementation((_event, handler) => {
-      eventHandler = handler;
-      return listener.promise;
+    listen.mockImplementation((event, handler) => {
+      if (event === "settings://changed") {
+        settingsEventHandler = handler;
+        return listener.promise;
+      }
+      autostartFailureHandler = handler;
+      return Promise.resolve(vi.fn());
     });
     invoke.mockImplementation((command) => {
       if (command === "get_settings") return getSettings.promise;
@@ -68,8 +74,23 @@ describe("useAppSettings", () => {
 
     listener.resolve(vi.fn());
     await waitFor(() => expect(invoke).toHaveBeenCalledWith("get_settings"));
-    act(() => eventHandler?.({ payload: NATIVE_SETTINGS } as Event<AppSettings>));
+    act(() => settingsEventHandler?.({ payload: NATIVE_SETTINGS } as Event<AppSettings>));
     getSettings.resolve({ ...DEFAULT_SETTINGS, revision: 1 });
+
+    await waitFor(() => expect(result.current.settings).toEqual(NATIVE_SETTINGS));
+  });
+
+  it("still loads settings when the optional tray failure listener is unavailable", async () => {
+    listen.mockImplementation((event) => {
+      if (event === "settings://changed") return Promise.resolve(vi.fn());
+      return Promise.reject(new Error("event unavailable"));
+    });
+    invoke.mockImplementation((command) => {
+      if (command === "get_settings") return Promise.resolve(NATIVE_SETTINGS);
+      throw new Error(`Unexpected command: ${command}`);
+    });
+
+    const { result } = renderHook(() => useAppSettings());
 
     await waitFor(() => expect(result.current.settings).toEqual(NATIVE_SETTINGS));
   });
@@ -80,8 +101,9 @@ describe("useAppSettings", () => {
       revision: 0,
       appearance: { accent: "#123456", scale: 1.25 },
     };
-    listen.mockImplementation((_event, handler) => {
-      eventHandler = handler;
+    listen.mockImplementation((event, handler) => {
+      if (event === "settings://changed") settingsEventHandler = handler;
+      else autostartFailureHandler = handler;
       return Promise.resolve(vi.fn());
     });
     invoke.mockImplementation((command) => {
@@ -91,7 +113,7 @@ describe("useAppSettings", () => {
     const { result } = renderHook(() => useAppSettings());
 
     await waitFor(() => expect(result.current.settings).toEqual(revisionZero));
-    act(() => eventHandler?.({
+    act(() => settingsEventHandler?.({
       payload: { ...revisionZero, appearance: { accent: "#FFFFFF", scale: 1.5 } },
     } as Event<AppSettings>));
 
@@ -224,8 +246,9 @@ describe("useAppSettings", () => {
 
   it("revision-gates command responses and clears an earlier update error on success", async () => {
     const update = deferred<AppSettings>();
-    listen.mockImplementation((_event, handler) => {
-      eventHandler = handler;
+    listen.mockImplementation((event, handler) => {
+      if (event === "settings://changed") settingsEventHandler = handler;
+      else autostartFailureHandler = handler;
       return Promise.resolve(vi.fn());
     });
     invoke.mockImplementation((command) => {
@@ -241,7 +264,7 @@ describe("useAppSettings", () => {
       request = result.current.updateAppearance({ accent: "#FFFFFF", scale: 1.5 });
     });
     const newer = { ...NATIVE_SETTINGS, revision: 4, appearance: { accent: "#000000", scale: 1 } };
-    act(() => eventHandler?.({ payload: newer } as Event<AppSettings>));
+    act(() => settingsEventHandler?.({ payload: newer } as Event<AppSettings>));
     update.resolve({ ...NATIVE_SETTINGS, revision: 3, appearance: { accent: "#FFFFFF", scale: 1.5 } });
     await act(() => request);
 
@@ -448,10 +471,12 @@ describe("useAppSettings", () => {
       "codex-pulse.appearance",
       JSON.stringify({ accent: "#12abef", scale: 1.25 }),
     );
-    const unlisteners = [vi.fn(), vi.fn()];
+    const unlisteners = [vi.fn(), vi.fn(), vi.fn(), vi.fn()];
     listen
       .mockResolvedValueOnce(unlisteners[0])
-      .mockResolvedValueOnce(unlisteners[1]);
+      .mockResolvedValueOnce(unlisteners[1])
+      .mockResolvedValueOnce(unlisteners[2])
+      .mockResolvedValueOnce(unlisteners[3]);
     invoke.mockImplementation((command) => {
       if (command === "get_settings") {
         return Promise.resolve({
@@ -471,8 +496,9 @@ describe("useAppSettings", () => {
 
     const { unmount } = render(<StrictMode><HookProbe /></StrictMode>);
 
-    await waitFor(() => expect(listen).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(listen).toHaveBeenCalledTimes(4));
     await waitFor(() => expect(unlisteners[0]).toHaveBeenCalledOnce());
+    await waitFor(() => expect(unlisteners[1]).toHaveBeenCalledOnce());
     await waitFor(() => expect(invoke).toHaveBeenCalledTimes(2));
     expect(invoke).toHaveBeenCalledWith("get_settings");
     expect(invoke).toHaveBeenCalledWith("migrate_legacy_appearance", {
@@ -482,19 +508,26 @@ describe("useAppSettings", () => {
     expect(localStorage.getItem("codex-pulse.appearance")).toBeNull();
 
     unmount();
-    expect(unlisteners[1]).toHaveBeenCalledOnce();
+    expect(unlisteners[2]).toHaveBeenCalledOnce();
+    expect(unlisteners[3]).toHaveBeenCalledOnce();
   });
 
-  it("unlistens when listener setup resolves after unmount", async () => {
-    const listener = deferred<UnlistenFn>();
-    const unlisten = vi.fn();
-    listen.mockReturnValue(listener.promise);
+  it("unlistens both delayed listeners when setup resolves after unmount", async () => {
+    const settingsListener = deferred<UnlistenFn>();
+    const failureListener = deferred<UnlistenFn>();
+    const settingsUnlisten = vi.fn();
+    const failureUnlisten = vi.fn();
+    listen
+      .mockReturnValueOnce(settingsListener.promise)
+      .mockReturnValueOnce(failureListener.promise);
     const { unmount } = renderHook(() => useAppSettings());
 
     unmount();
-    listener.resolve(unlisten);
+    settingsListener.resolve(settingsUnlisten);
+    failureListener.resolve(failureUnlisten);
 
-    await waitFor(() => expect(unlisten).toHaveBeenCalledOnce());
+    await waitFor(() => expect(settingsUnlisten).toHaveBeenCalledOnce());
+    await waitFor(() => expect(failureUnlisten).toHaveBeenCalledOnce());
     expect(invoke).not.toHaveBeenCalledWith("get_settings");
   });
 
@@ -535,6 +568,25 @@ describe("useAppSettings", () => {
     expect(result.current.settings.desktop.autostart).toBe(false);
     expect(result.current.error).toBe("开机启动设置失败，请重试。");
     expect(result.current.error).not.toContain("registry");
+  });
+
+  it("shows fixed text and retains system truth after a native tray autostart failure", async () => {
+    listen.mockImplementation((event, handler) => {
+      if (event === "settings://changed") settingsEventHandler = handler;
+      else if (event === "autostart://failed") autostartFailureHandler = handler;
+      return Promise.resolve(vi.fn());
+    });
+    invoke.mockImplementation((command) => {
+      if (command === "get_settings") return Promise.resolve(NATIVE_SETTINGS);
+      throw new Error(`Unexpected command: ${command}`);
+    });
+    const { result } = renderHook(() => useAppSettings());
+    await waitFor(() => expect(result.current.settings).toEqual(NATIVE_SETTINGS));
+
+    act(() => autostartFailureHandler?.({ payload: undefined } as Event<void>));
+
+    expect(result.current.settings.desktop.autostart).toBe(false);
+    expect(result.current.error).toBe("开机启动设置失败，请重试。");
   });
 
   it("does not let a later appearance success suppress an autostart rejection", async () => {

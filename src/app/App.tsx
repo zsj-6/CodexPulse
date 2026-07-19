@@ -19,8 +19,8 @@ export default function App() {
   const snapshot = useUsageSnapshot();
   const { settings, updateAppearance, setAutostart, error } = useAppSettings();
   const [expanded, setExpanded] = useState(false);
+  const [settingsFocusRequest, setSettingsFocusRequest] = useState(0);
   const settingsSection = useRef<HTMLElement>(null);
-  const focusSettingsAfterExpand = useRef(false);
   const preferences = settings.appearance;
   const collapse = useCallback(() => setExpanded(false), []);
   const autoCollapse = useAutoCollapse({ delayMs: 1000, enabled: expanded, onCollapse: collapse });
@@ -55,7 +55,7 @@ export default function App() {
     void listen("window://open-settings", () => {
       if (disposed) return;
       autoCollapse.cancel();
-      focusSettingsAfterExpand.current = true;
+      setSettingsFocusRequest((request) => request + 1);
       setExpanded(true);
     })
       .then((removeListener) => {
@@ -70,11 +70,10 @@ export default function App() {
   }, [autoCollapse.cancel]);
 
   useEffect(() => {
-    if (expanded && focusSettingsAfterExpand.current) {
-      focusSettingsAfterExpand.current = false;
+    if (expanded && settingsFocusRequest > 0) {
       settingsSection.current?.focus();
     }
-  }, [expanded]);
+  }, [expanded, settingsFocusRequest]);
 
   const onPointerLeave = () => {
     const active = document.activeElement;

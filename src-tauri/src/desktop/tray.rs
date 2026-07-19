@@ -1,4 +1,4 @@
-use std::sync::Mutex;
+use std::{future::Future, sync::Mutex};
 
 use tauri::{
     menu::{CheckMenuItem, Menu, MenuItem},
@@ -8,7 +8,10 @@ use tauri::{
 use tokio::sync::mpsc;
 
 use crate::{
-    desktop::{autostart::set_autostart_and_publish, window::show_main_window},
+    desktop::{
+        autostart::{set_autostart_and_publish, AutostartError, AutostartPort},
+        window::show_main_window,
+    },
     settings::{commands::SETTINGS_CHANGED_EVENT, AppSettings, SettingsState},
 };
 
@@ -23,6 +26,7 @@ pub const SETTINGS_LABEL: &str = "设置";
 pub const QUIT_LABEL: &str = "退出";
 
 pub const OPEN_SETTINGS_EVENT: &str = "window://open-settings";
+pub const AUTOSTART_FAILED_EVENT: &str = "autostart://failed";
 pub const TRAY_MENU: [(&str, &str, bool); 4] = [
     (SHOW_ID, SHOW_LABEL, false),
     (AUTOSTART_ID, AUTOSTART_LABEL, true),
@@ -34,6 +38,13 @@ fn autostart_from_settings_event(payload: &str) -> Result<bool, ()> {
     serde_json::from_str::<AppSettings>(payload)
         .map(|settings| settings.desktop.autostart)
         .map_err(|_| ())
+}
+
+#[cfg(test)]
+fn has_desktop_setup_guard(source: &str) -> bool {
+    source.lines().collect::<Vec<_>>().windows(2).any(|lines| {
+        lines[0].trim() == "#[cfg(desktop)]" && lines[1].trim() == "use desktop::tray::setup_tray;"
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,6 +68,45 @@ pub trait TrayPort {
     fn hide(&self) -> Result<(), ()>;
     fn open_settings(&self) -> Result<(), ()>;
     fn quit(&self);
+}
+
+trait TrayAutostartCheck {
+    fn set_checked(&self, checked: bool) -> Result<(), ()>;
+}
+
+impl<R: Runtime> TrayAutostartCheck for CheckMenuItem<R> {
+    fn set_checked(&self, checked: bool) -> Result<(), ()> {
+        CheckMenuItem::set_checked(self, checked).map_err(|_| ())
+    }
+}
+
+async fn apply_tray_autostart<A, C, F, Fut, N>(
+    port: &A,
+    state: &SettingsState,
+    check: &C,
+    enabled: bool,
+    publish: F,
+    notify_failure: N,
+) -> Result<AppSettings, AutostartError>
+where
+    A: AutostartPort,
+    C: TrayAutostartCheck,
+    F: FnOnce(AppSettings) -> Fut,
+    Fut: Future<Output = Result<(), ()>>,
+    N: FnOnce() -> Result<(), ()>,
+{
+    let result = set_autostart_and_publish(port, state, enabled, publish).await;
+    if result.is_err() {
+        let current = state.get().await;
+        if check.set_checked(current.desktop.autostart).is_err() {
+            eprintln!("tray autostart state could not be restored");
+        }
+        if notify_failure().is_err() {
+            eprintln!("tray autostart failure event could not be published");
+        }
+        eprintln!("tray autostart operation failed");
+    }
+    result
 }
 
 pub fn execute_action(port: &impl TrayPort, action: TrayAction) {
@@ -158,18 +208,19 @@ pub fn setup_tray<R: Runtime>(app: &AppHandle<R>) -> Result<TrayState<R>, ()> {
         while let Some(enabled) = autostart_receiver.recv().await {
             let state = worker_app.state::<SettingsState>();
             let publish_app = worker_app.clone();
-            if set_autostart_and_publish(&worker_app, &state, enabled, move |settings| {
-                let app = publish_app.clone();
-                async move { app.emit(SETTINGS_CHANGED_EVENT, settings).map_err(|_| ()) }
-            })
-            .await
-            .is_err()
-            {
-                let current = state.get().await;
-                if worker_item.set_checked(current.desktop.autostart).is_err() {
-                    eprintln!("tray autostart state could not be restored");
-                }
-            }
+            let failure_app = worker_app.clone();
+            let _ = apply_tray_autostart(
+                &worker_app,
+                &state,
+                &worker_item,
+                enabled,
+                move |settings| {
+                    let app = publish_app.clone();
+                    async move { app.emit(SETTINGS_CHANGED_EVENT, settings).map_err(|_| ()) }
+                },
+                move || failure_app.emit(AUTOSTART_FAILED_EVENT, ()).map_err(|_| ()),
+            )
+            .await;
         }
     });
 
@@ -260,13 +311,45 @@ pub fn tray_action(input: TrayInput<'_>, current_state: bool) -> TrayAction {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    };
 
     use super::*;
+    use crate::{desktop::autostart::AutostartPort, settings::store::MemorySettingsStore};
 
     #[derive(Default)]
     struct FakeTrayPort {
         calls: Mutex<Vec<&'static str>>,
+    }
+
+    struct FailingEnable;
+
+    impl AutostartPort for FailingEnable {
+        fn is_enabled(&self) -> Result<bool, ()> {
+            Ok(false)
+        }
+
+        fn enable(&self) -> Result<(), ()> {
+            Err(())
+        }
+
+        fn disable(&self) -> Result<(), ()> {
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeAutostartCheck {
+        values: Mutex<Vec<bool>>,
+    }
+
+    impl TrayAutostartCheck for FakeAutostartCheck {
+        fn set_checked(&self, checked: bool) -> Result<(), ()> {
+            self.values.lock().unwrap().push(checked);
+            Ok(())
+        }
     }
 
     impl TrayPort for FakeTrayPort {
@@ -332,6 +415,7 @@ mod tests {
         assert_eq!(SETTINGS_LABEL, "设置");
         assert_eq!(QUIT_LABEL, "退出");
         assert_eq!(OPEN_SETTINGS_EVENT, "window://open-settings");
+        assert_eq!(AUTOSTART_FAILED_EVENT, "autostart://failed");
         assert_eq!(
             TRAY_MENU,
             [
@@ -365,8 +449,38 @@ mod tests {
         let lib = include_str!("../lib.rs");
 
         assert!(cargo.contains("tauri = { version = \"2\", features = [\"tray-icon\"] }"));
-        assert!(lib.contains("#[cfg(desktop)]\nuse desktop::tray::setup_tray;"));
+        assert!(has_desktop_setup_guard(lib));
+        assert!(has_desktop_setup_guard(
+            "#[cfg(desktop)]\r\nuse desktop::tray::setup_tray;"
+        ));
         assert_eq!(lib.matches("setup_tray(app.handle()").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn failed_tray_autostart_restores_truth_and_notifies_the_ui_once() {
+        let state = SettingsState::new(Arc::new(MemorySettingsStore::default()))
+            .await
+            .unwrap();
+        let check = FakeAutostartCheck::default();
+        let notifications = AtomicUsize::new(0);
+
+        let result = apply_tray_autostart(
+            &FailingEnable,
+            &state,
+            &check,
+            true,
+            |_| async { Ok(()) },
+            || {
+                notifications.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .await;
+
+        assert!(result.is_err());
+        assert!(!state.get().await.desktop.autostart);
+        assert_eq!(*check.values.lock().unwrap(), vec![false]);
+        assert_eq!(notifications.load(Ordering::SeqCst), 1);
     }
 
     #[test]

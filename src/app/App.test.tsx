@@ -232,6 +232,24 @@ describe("App", () => {
     expect(settings).toBeInTheDocument();
   });
 
+  it("renews settings focus and the collapse deadline when already expanded", () => {
+    vi.useFakeTimers();
+    mockUseUsageSnapshot.mockReturnValue(DUAL_WINDOW_SNAPSHOT);
+    render(<App />);
+    act(() => emitOpenSettings?.());
+    const settings = screen.getByRole("region", { name: "Appearance settings" });
+    settings.blur();
+    expect(settings).not.toHaveFocus();
+
+    fireEvent.pointerLeave(screen.getByTestId("monitor-surface"));
+    act(() => vi.advanceTimersByTime(500));
+    act(() => emitOpenSettings?.());
+
+    expect(settings).toHaveFocus();
+    act(() => vi.advanceTimersByTime(500));
+    expect(settings).toBeInTheDocument();
+  });
+
   it("cleans up a listener that resolves after unmount", async () => {
     mockUseUsageSnapshot.mockReturnValue(DUAL_WINDOW_SNAPSHOT);
     let resolveListen: ((unlisten: () => void) => void) | undefined;
