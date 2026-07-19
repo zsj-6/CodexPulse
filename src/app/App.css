@@ -96,6 +96,8 @@ h1 { margin: 2px 0 0; font-size: calc(14px * var(--ui-scale)); font-weight: 650;
 .scale-control span { display: flex; justify-content: space-between; }
 .scale-control output { color: #eef1ed; font-variant-numeric: tabular-nums; }
 .appearance-settings input[type="range"] { width: 100%; height: 12px; accent-color: var(--accent); }
+.appearance-settings .autostart-control { grid-column: 1 / -1; display: flex; align-items: center; gap: 6px; }
+.appearance-settings input[type="checkbox"] { accent-color: var(--accent); }
 
 @media (prefers-reduced-motion: no-preference) {
   .detail-card, .appearance-settings { animation: reveal 120ms ease-out; transform-origin: top; }

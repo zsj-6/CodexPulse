@@ -295,6 +295,10 @@ impl SettingsState {
             .await
     }
 
+    pub async fn update_autostart(&self, enabled: bool) -> Result<AppSettings, SettingsError> {
+        self.mutate(|next| next.desktop.autostart = enabled).await
+    }
+
     pub async fn migrate_legacy(
         &self,
         accent: Option<&str>,

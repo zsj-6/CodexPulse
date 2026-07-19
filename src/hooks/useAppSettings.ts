@@ -6,6 +6,7 @@ import { loadPreferences, PREFERENCES_KEY } from "../app/preferences";
 import type { AppSettings } from "../model/settings";
 
 export const SETTINGS_ERROR = "设置无法保存，请重试。";
+export const AUTOSTART_ERROR = "开机启动设置失败，请重试。";
 
 const DEFAULT_SETTINGS: AppSettings = {
   schemaVersion: 1,
@@ -28,6 +29,7 @@ function legacyAppearance(): { accent: string | null; scale: number | null } {
 export function useAppSettings(): {
   settings: AppSettings;
   updateAppearance: (patch: Partial<AppearancePreferences>) => Promise<void>;
+  setAutostart: (enabled: boolean) => Promise<void>;
   error: string | null;
 } {
   const [settings, setSettings] = useState(DEFAULT_SETTINGS);
@@ -134,5 +136,20 @@ export function useAppSettings(): {
     }
   }, [applyIfNewer, reconcileDraft]);
 
-  return { settings, updateAppearance, error };
+  const setAutostart = useCallback(async (enabled: boolean) => {
+    const token = nextUpdateTokenRef.current + 1;
+    nextUpdateTokenRef.current = token;
+    latestUpdateTokenRef.current = token;
+    try {
+      const updated = await invoke<AppSettings>("set_autostart", { enabled });
+      if (!mountedRef.current) return;
+      applyIfNewer(updated);
+      if (token === latestUpdateTokenRef.current) setError(null);
+    } catch {
+      if (!mountedRef.current) return;
+      if (token === latestUpdateTokenRef.current) setError(AUTOSTART_ERROR);
+    }
+  }, [applyIfNewer]);
+
+  return { settings, updateAppearance, setAutostart, error };
 }

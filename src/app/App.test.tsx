@@ -14,6 +14,7 @@ vi.mock("@tauri-apps/api/window", () => ({ getCurrentWindow: () => ({ startDragg
 const mockUseUsageSnapshot = vi.mocked(useUsageSnapshot);
 const mockUseAppSettings = vi.mocked(useAppSettings);
 const updateAppearance = vi.fn();
+const setAutostart = vi.fn();
 
 const SETTINGS: AppSettings = {
   schemaVersion: 1,
@@ -38,7 +39,8 @@ describe("App", () => {
     localStorage.clear();
     mockUseUsageSnapshot.mockReset();
     updateAppearance.mockReset();
-    mockUseAppSettings.mockReturnValue({ settings: SETTINGS, updateAppearance, error: null });
+    setAutostart.mockReset();
+    mockUseAppSettings.mockReturnValue({ settings: SETTINGS, updateAppearance, setAutostart, error: null });
   });
 
   afterEach(() => {
@@ -157,6 +159,7 @@ describe("App", () => {
     mockUseAppSettings.mockReturnValue({
       settings: SETTINGS,
       updateAppearance,
+      setAutostart,
       error: "设置无法保存，请重试。",
     });
 
@@ -164,5 +167,35 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("button", { name: "展开额度详情" }));
 
     expect(screen.getByText("设置无法保存，请重试。")).toHaveAttribute("role", "status");
+  });
+
+  it("shows autostart off by default and invokes an explicit enable", () => {
+    mockUseUsageSnapshot.mockReturnValue(DUAL_WINDOW_SNAPSHOT);
+    render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: "展开额度详情" }));
+
+    const checkbox = screen.getByRole("checkbox", { name: "开机启动" });
+    expect(checkbox).not.toBeChecked();
+
+    fireEvent.click(checkbox);
+    expect(setAutostart).toHaveBeenCalledWith(true);
+  });
+
+  it("renders the native autostart success state and rejection status", () => {
+    mockUseUsageSnapshot.mockReturnValue(DUAL_WINDOW_SNAPSHOT);
+    mockUseAppSettings.mockReturnValue({
+      settings: {
+        ...SETTINGS,
+        desktop: { ...SETTINGS.desktop, autostart: true },
+      },
+      updateAppearance,
+      setAutostart,
+      error: "开机启动设置失败，请重试。",
+    });
+    render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: "展开额度详情" }));
+
+    expect(screen.getByRole("checkbox", { name: "开机启动" })).toBeChecked();
+    expect(screen.getByText("开机启动设置失败，请重试。")).toHaveAttribute("role", "status");
   });
 });

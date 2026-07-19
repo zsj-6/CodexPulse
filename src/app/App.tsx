@@ -16,7 +16,7 @@ import "./App.css";
 
 export default function App() {
   const snapshot = useUsageSnapshot();
-  const { settings, updateAppearance, error } = useAppSettings();
+  const { settings, updateAppearance, setAutostart, error } = useAppSettings();
   const [expanded, setExpanded] = useState(false);
   const preferences = settings.appearance;
   const collapse = useCallback(() => setExpanded(false), []);
@@ -113,6 +113,15 @@ export default function App() {
                 void updateAppearance({ scale });
               }}
             />
+          </label>
+          <label className="autostart-control">
+            <input
+              aria-label="开机启动"
+              type="checkbox"
+              checked={settings.desktop.autostart}
+              onChange={(event) => void setAutostart(event.currentTarget.checked)}
+            />
+            <span>开机启动</span>
           </label>
           {error ? <p role="status">{error}</p> : null}
         </section>

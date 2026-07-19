@@ -4,9 +4,10 @@ pub mod settings;
 pub mod usage;
 
 use commands::get_usage_snapshot;
+use desktop::autostart::reconcile_autostart;
 use desktop::window::{show_main_window, start_position_persistence, DesktopState};
 use settings::{
-    commands::{get_settings, migrate_legacy_appearance, update_appearance},
+    commands::{get_settings, migrate_legacy_appearance, set_autostart, update_appearance},
     SettingsState, TauriSettingsStore,
 };
 use std::sync::Arc;
@@ -22,12 +23,17 @@ pub fn run() {
     let usage_state = UsageState::default();
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_store::Builder::default().build())
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            None,
+        ))
         .manage(usage_state.clone())
         .invoke_handler(tauri::generate_handler![
             get_usage_snapshot,
             get_settings,
             migrate_legacy_appearance,
-            update_appearance
+            update_appearance,
+            set_autostart
         ])
         .setup(move |app| {
             let store = app
@@ -40,6 +46,12 @@ pub fn run() {
                 tauri::async_runtime::block_on(SettingsState::new(backend.clone()))
                     .map_err(|_| "settings state unavailable")?;
             app.manage(settings_state.clone());
+
+            if tauri::async_runtime::block_on(reconcile_autostart(app.handle(), &settings_state))
+                .is_err()
+            {
+                eprintln!("autostart reconciliation failed");
+            }
 
             if show_main_window(app.handle()).is_err() {
                 eprintln!("main window startup restore failed");

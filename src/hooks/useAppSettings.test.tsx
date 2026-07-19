@@ -497,4 +497,43 @@ describe("useAppSettings", () => {
     await waitFor(() => expect(unlisten).toHaveBeenCalledOnce());
     expect(invoke).not.toHaveBeenCalledWith("get_settings");
   });
+
+  it("invokes native autostart and applies the successful settings response", async () => {
+    const enabled = {
+      ...NATIVE_SETTINGS,
+      revision: 3,
+      desktop: { ...NATIVE_SETTINGS.desktop, autostart: true },
+    };
+    listen.mockResolvedValue(vi.fn());
+    invoke.mockImplementation((command) => {
+      if (command === "get_settings") return Promise.resolve(NATIVE_SETTINGS);
+      if (command === "set_autostart") return Promise.resolve(enabled);
+      throw new Error(`Unexpected command: ${command}`);
+    });
+    const { result } = renderHook(() => useAppSettings());
+    await waitFor(() => expect(result.current.settings).toEqual(NATIVE_SETTINGS));
+
+    await act(() => result.current.setAutostart(true));
+
+    expect(invoke).toHaveBeenCalledWith("set_autostart", { enabled: true });
+    expect(result.current.settings).toEqual(enabled);
+    expect(result.current.error).toBeNull();
+  });
+
+  it("retains the prior autostart state and exposes fixed text after rejection", async () => {
+    listen.mockResolvedValue(vi.fn());
+    invoke.mockImplementation((command) => {
+      if (command === "get_settings") return Promise.resolve(NATIVE_SETTINGS);
+      if (command === "set_autostart") return Promise.reject(new Error("private registry detail"));
+      throw new Error(`Unexpected command: ${command}`);
+    });
+    const { result } = renderHook(() => useAppSettings());
+    await waitFor(() => expect(result.current.settings).toEqual(NATIVE_SETTINGS));
+
+    await act(() => result.current.setAutostart(true));
+
+    expect(result.current.settings.desktop.autostart).toBe(false);
+    expect(result.current.error).toBe("开机启动设置失败，请重试。");
+    expect(result.current.error).not.toContain("registry");
+  });
 });

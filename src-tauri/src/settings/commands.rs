@@ -3,6 +3,7 @@ use std::future::Future;
 use tauri::{AppHandle, Emitter, State};
 
 use super::{AppSettings, SettingsState};
+use crate::desktop::autostart::set_autostart_and_publish;
 
 #[cfg(test)]
 mod tests {
@@ -141,6 +142,7 @@ mod tests {
 
 pub const SETTINGS_CHANGED_EVENT: &str = "settings://changed";
 const SETTINGS_UPDATE_ERROR: &str = "Settings could not be saved.";
+const AUTOSTART_UPDATE_ERROR: &str = "Autostart could not be updated.";
 
 async fn migrate_legacy_and_publish<F, Fut>(
     state: &SettingsState,
@@ -213,4 +215,20 @@ pub async fn update_appearance(
         app.emit(SETTINGS_CHANGED_EVENT, &settings).map_err(|_| ())
     })
     .await
+}
+
+#[tauri::command]
+pub async fn set_autostart(
+    app: AppHandle,
+    state: State<'_, SettingsState>,
+    enabled: bool,
+) -> Result<AppSettings, String> {
+    let publisher = app.clone();
+    set_autostart_and_publish(&app, &state, enabled, move |settings| async move {
+        publisher
+            .emit(SETTINGS_CHANGED_EVENT, &settings)
+            .map_err(|_| ())
+    })
+    .await
+    .map_err(|_| AUTOSTART_UPDATE_ERROR.to_owned())
 }
