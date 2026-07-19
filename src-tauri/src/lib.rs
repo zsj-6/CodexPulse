@@ -1,5 +1,6 @@
 pub mod commands;
 pub mod desktop;
+pub mod history;
 pub mod settings;
 pub mod usage;
 

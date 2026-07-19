@@ -1,0 +1,298 @@
+use serde::Serialize;
+
+const DAY_SECONDS: i64 = 24 * 60 * 60;
+const CYCLE_SECONDS: i64 = 7 * DAY_SECONDS;
+const HISTORY_CYCLE_COUNT: usize = 12;
+const DAYS_PER_CYCLE: usize = 7;
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DailyTokenTotal {
+    pub start_at: i64,
+    pub tokens: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TokenCycle {
+    pub start_at: i64,
+    pub end_at: i64,
+    pub days: Vec<DailyTokenTotal>,
+    pub total_tokens: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TokenHistorySnapshot {
+    pub today_tokens: u64,
+    pub cycles: Vec<TokenCycle>,
+    pub observed_at: i64,
+    pub partial: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TokenObservation {
+    pub observed_at: i64,
+    pub total_tokens: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum TokenHistoryError {
+    #[error("token history arithmetic overflow")]
+    ArithmeticOverflow,
+}
+
+pub fn aggregate_token_history(
+    sessions: &[Vec<TokenObservation>],
+    today_start_at: i64,
+    weekly_resets_at: i64,
+) -> Result<TokenHistorySnapshot, TokenHistoryError> {
+    let tomorrow_start_at = checked_time_add(today_start_at, DAY_SECONDS)?;
+    let mut cycles = build_cycles(tomorrow_start_at, weekly_resets_at)?;
+    let mut today_tokens = 0;
+    let mut observed_at = 0;
+
+    for session in sessions {
+        let mut observations = session.clone();
+        observations.sort_by_key(|observation| observation.observed_at);
+        let mut previous_total = None;
+
+        for observation in observations {
+            observed_at = observed_at.max(observation.observed_at);
+            let delta = observation_delta(previous_total, observation.total_tokens)?;
+            previous_total = Some(observation.total_tokens);
+
+            if delta == 0 {
+                continue;
+            }
+
+            if observation.observed_at >= today_start_at
+                && observation.observed_at < tomorrow_start_at
+            {
+                today_tokens = checked_token_add(today_tokens, delta)?;
+            }
+
+            add_to_cycle(&mut cycles, observation.observed_at, delta)?;
+        }
+    }
+
+    Ok(TokenHistorySnapshot {
+        today_tokens,
+        cycles,
+        observed_at,
+        partial: false,
+    })
+}
+
+fn build_cycles(
+    tomorrow_start_at: i64,
+    weekly_resets_at: i64,
+) -> Result<Vec<TokenCycle>, TokenHistoryError> {
+    let mut cycles = Vec::with_capacity(HISTORY_CYCLE_COUNT);
+
+    for cycle_index in 0..HISTORY_CYCLE_COUNT {
+        let cycle_offset = checked_time_mul(cycle_index as i64, CYCLE_SECONDS)?;
+        let end_at = checked_time_sub(weekly_resets_at, cycle_offset)?;
+        let start_at = checked_time_sub(end_at, CYCLE_SECONDS)?;
+        let mut days = Vec::with_capacity(DAYS_PER_CYCLE);
+
+        for day_index in 0..DAYS_PER_CYCLE {
+            let day_offset = checked_time_mul(day_index as i64, DAY_SECONDS)?;
+            let day_start_at = checked_time_add(start_at, day_offset)?;
+            let is_future_active_day = cycle_index == 0 && day_start_at >= tomorrow_start_at;
+
+            days.push(DailyTokenTotal {
+                start_at: day_start_at,
+                tokens: (!is_future_active_day).then_some(0),
+            });
+        }
+
+        cycles.push(TokenCycle {
+            start_at,
+            end_at,
+            days,
+            total_tokens: 0,
+        });
+    }
+
+    Ok(cycles)
+}
+
+fn add_to_cycle(
+    cycles: &mut [TokenCycle],
+    observed_at: i64,
+    delta: u64,
+) -> Result<(), TokenHistoryError> {
+    let Some(cycle) = cycles
+        .iter_mut()
+        .find(|cycle| observed_at >= cycle.start_at && observed_at < cycle.end_at)
+    else {
+        return Ok(());
+    };
+
+    for day in &mut cycle.days {
+        let day_end_at = checked_time_add(day.start_at, DAY_SECONDS)?;
+        if observed_at < day.start_at || observed_at >= day_end_at {
+            continue;
+        }
+
+        let Some(day_tokens) = day.tokens else {
+            return Ok(());
+        };
+
+        day.tokens = Some(checked_token_add(day_tokens, delta)?);
+        cycle.total_tokens = checked_token_add(cycle.total_tokens, delta)?;
+        return Ok(());
+    }
+
+    Ok(())
+}
+
+fn observation_delta(
+    previous_total: Option<u64>,
+    total_tokens: u64,
+) -> Result<u64, TokenHistoryError> {
+    match previous_total {
+        Some(previous_total) if total_tokens >= previous_total => total_tokens
+            .checked_sub(previous_total)
+            .ok_or(TokenHistoryError::ArithmeticOverflow),
+        _ => Ok(total_tokens),
+    }
+}
+
+fn checked_token_add(left: u64, right: u64) -> Result<u64, TokenHistoryError> {
+    left.checked_add(right)
+        .ok_or(TokenHistoryError::ArithmeticOverflow)
+}
+
+fn checked_time_add(left: i64, right: i64) -> Result<i64, TokenHistoryError> {
+    left.checked_add(right)
+        .ok_or(TokenHistoryError::ArithmeticOverflow)
+}
+
+fn checked_time_sub(left: i64, right: i64) -> Result<i64, TokenHistoryError> {
+    left.checked_sub(right)
+        .ok_or(TokenHistoryError::ArithmeticOverflow)
+}
+
+fn checked_time_mul(left: i64, right: i64) -> Result<i64, TokenHistoryError> {
+    left.checked_mul(right)
+        .ok_or(TokenHistoryError::ArithmeticOverflow)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{aggregate_token_history, TokenObservation};
+
+    const DAY: i64 = 86_400;
+    const WEEK: i64 = 7 * DAY;
+
+    fn sessions(rows: &[&[(i64, u64)]]) -> Vec<Vec<TokenObservation>> {
+        rows.iter()
+            .map(|session| {
+                session
+                    .iter()
+                    .map(|&(observed_at, total_tokens)| TokenObservation {
+                        observed_at,
+                        total_tokens,
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn differences_cumulative_observations_without_double_counting() {
+        let history = aggregate_token_history(
+            &sessions(&[&[(10 * DAY, 10), (10 * DAY + 1, 25), (10 * DAY + 2, 40)]]),
+            10 * DAY,
+            14 * DAY,
+        )
+        .unwrap();
+
+        assert_eq!(history.today_tokens, 40);
+        assert_eq!(history.cycles[0].total_tokens, 40);
+    }
+
+    #[test]
+    fn decrease_starts_a_new_cumulative_counter_segment() {
+        let history = aggregate_token_history(
+            &sessions(&[&[(10 * DAY, 100), (10 * DAY + 1, 30), (10 * DAY + 2, 50)]]),
+            10 * DAY,
+            14 * DAY,
+        )
+        .unwrap();
+
+        assert_eq!(history.today_tokens, 150);
+        assert_eq!(history.cycles[0].total_tokens, 150);
+    }
+
+    #[test]
+    fn session_streams_keep_independent_counter_baselines() {
+        let history = aggregate_token_history(
+            &sessions(&[&[(10 * DAY, 30)], &[(10 * DAY + 1, 20)]]),
+            10 * DAY,
+            14 * DAY,
+        )
+        .unwrap();
+
+        assert_eq!(history.today_tokens, 50);
+        assert_eq!(history.cycles[0].total_tokens, 50);
+    }
+
+    #[test]
+    fn buckets_today_at_the_supplied_local_midnight() {
+        let history = aggregate_token_history(
+            &sessions(&[&[(10 * DAY - 1, 5), (10 * DAY, 12)]]),
+            10 * DAY,
+            14 * DAY,
+        )
+        .unwrap();
+
+        assert_eq!(history.today_tokens, 7);
+        assert_eq!(history.cycles[0].days[2].tokens, Some(5));
+        assert_eq!(history.cycles[0].days[3].tokens, Some(7));
+    }
+
+    #[test]
+    fn returns_current_cycle_and_eleven_preceding_exact_weekly_cycles() {
+        let history = aggregate_token_history(&[], 10 * DAY, 14 * DAY).unwrap();
+
+        assert_eq!(history.cycles.len(), 12);
+        assert_eq!(history.cycles[0].start_at, 7 * DAY);
+        assert_eq!(history.cycles[0].end_at, 14 * DAY);
+        assert!(history.cycles.windows(2).all(|cycles| {
+            cycles[0].start_at - cycles[1].start_at == WEEK
+                && cycles[0].end_at - cycles[1].end_at == WEEK
+        }));
+        assert!(history.cycles.iter().all(|cycle| cycle.days.len() == 7));
+    }
+
+    #[test]
+    fn represents_future_days_in_the_active_cycle_as_unknown() {
+        let history = aggregate_token_history(&[], 10 * DAY, 14 * DAY).unwrap();
+
+        assert_eq!(history.cycles[0].days[3].tokens, Some(0));
+        assert_eq!(history.cycles[0].days[4].tokens, None);
+        assert_eq!(history.cycles[0].days[6].tokens, None);
+    }
+
+    #[test]
+    fn reports_a_fixed_error_for_checked_arithmetic_failures() {
+        for (today_start_at, weekly_resets_at, rows) in [
+            (i64::MAX, 14 * DAY, sessions(&[])),
+            (10 * DAY, i64::MIN, sessions(&[])),
+            (
+                10 * DAY,
+                14 * DAY,
+                sessions(&[&[(10 * DAY, u64::MAX)], &[(10 * DAY + 1, u64::MAX)]]),
+            ),
+        ] {
+            let error = aggregate_token_history(&rows, today_start_at, weekly_resets_at)
+                .unwrap_err()
+                .to_string();
+            assert_eq!(error, "token history arithmetic overflow");
+        }
+    }
+}
