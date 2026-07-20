@@ -4,7 +4,9 @@ Codex Pulse 是 Windows 上的本地悬浮窗，用于查看 **Codex Plus / Pro*
 
 ## 当前实现范围
 
-- 读取 `%USERPROFILE%\.codex\sessions\**\*.jsonl` 中的本地 Codex session 数据，并显示原生 session 快照中的额度窗口和当前 session Token 数。
+- 读取 `%USERPROFILE%\.codex\sessions\**\*.jsonl` 中的本地 Codex session 数据；解析分为两条本地路径：
+  - **历史扫描器**只从 `token_count` 记录提取 `timestamp`、`payload.type` 和 `total_token_usage.total_tokens`，用于计算每个 session 流的 delta 历史。
+  - **实时快照解析器**从最新有效的 `token_count` 记录读取 `total_token_usage` 的 `input_tokens`、`cached_input_tokens`、`output_tokens`、`reasoning_output_tokens` 和 `total_tokens`，以及 `rate_limits` 的 `used_percent`、`window_minutes`、`resets_at`，用于当前 session Token 与原生额度窗口。
 - 历史图表是本地估算：对每个 session 流分别比较连续的累计 `token_count`，只累计正向 delta；每个 delta 归属到**后一个**观测记录时间所在的本地日。因此，跨越本地午夜的增长归入后一个观测时间所在的日期。
 - 周期边界不由日历推测。只有原生额度快照提供 `window_minutes = 10080` 的周窗口时，才使用该窗口的 `resets_at` 作为锚点，计算当前周及向前的 12 个七天周期。
 - 这 12 个周期及其每日合计只保留在进程内存中；不会写入 SQLite、文件或云端。重启后会从本地 session 重新计算。
@@ -17,7 +19,7 @@ Codex Pulse 是 Windows 上的本地悬浮窗，用于查看 **Codex Plus / Pro*
 
 ## 隐私边界
 
-解析器只从 session JSONL 的 `token_count` 记录中提取观测时间和累计 Token 数，用于本地汇总。它不读取或保存 `auth.json`、API key、prompt、response、code 或项目文件名；也不上传数据、不包含 telemetry。完整说明见 [PRIVACY.md](PRIVACY.md)。
+历史扫描器和实时快照解析器都不读取或保存 `auth.json`、API key、prompt、response、code 或项目文件名；也不上传数据、不包含 telemetry。完整说明见 [PRIVACY.md](PRIVACY.md)。
 
 ## 开发与自动化门禁
 
@@ -25,6 +27,12 @@ Windows 开发需要 Node.js/npm、Rust stable MSVC、C++ Build Tools 和 WebVie
 
 ```powershell
 npm.cmd install
+npm.cmd run tauri dev
+```
+
+运行自动化门禁：
+
+```powershell
 npm.cmd test -- --run
 # package.json 没有 typecheck script：
 npx.cmd tsc --noEmit

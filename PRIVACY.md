@@ -1,7 +1,7 @@
 # Codex Pulse 隐私说明
 
 ```text
-Reads: %USERPROFILE%\.codex\sessions\**\*.jsonl 的 token_count 记录
+Reads: %USERPROFILE%\.codex\sessions\**\*.jsonl 的 token_count 记录（按下列两条本地解析路径）
 Never reads: %USERPROFILE%\.codex\auth.json、API key、prompt、response、code、项目文件名
 Stores: accent color、UI scale、autostart state、monitor name 和 relative window position
 Uploads: nothing
@@ -10,7 +10,12 @@ Telemetry: none
 
 ## 本地数据处理
 
-Codex Pulse 当前只面向 Codex Plus / Pro 的本地 Codex sessions。它在 `%USERPROFILE%\.codex\sessions` 下发现 `.jsonl` 文件，并只解析 `token_count` 记录所需的观测时间和累计 Token 数；未知或无效记录会跳过。应用不读取 `auth.json`、API key、prompt、response、code 或项目文件名，也不会将这些内容复制到应用状态、日志或持久化存储。
+Codex Pulse 当前只面向 Codex Plus / Pro 的本地 Codex sessions。它在 `%USERPROFILE%\.codex\sessions` 下发现 `.jsonl` 文件，并有两条独立的本地解析路径：
+
+- **历史扫描器**从 session JSONL 的 `token_count` 记录提取 `timestamp`、`payload.type` 和 `total_token_usage.total_tokens`，仅用于按 session 流计算本地 delta 历史。
+- **实时快照解析器**从最新有效的 `token_count` 记录读取 `timestamp`、`payload.type`、`total_token_usage` 的 `input_tokens`、`cached_input_tokens`、`output_tokens`、`reasoning_output_tokens`、`total_tokens`，以及 `rate_limits` 的 `used_percent`、`window_minutes`、`resets_at`，仅用于当前 session Token 快照与原生额度窗口。
+
+两条路径都不读取或保留 `auth.json`、API key、prompt、response、code 或项目文件名，也不会将这些内容复制到应用状态、日志或持久化存储；未知或无效记录会跳过。
 
 文件发现限制在固定 sessions 根目录及其 JSONL 后代，拒绝越界路径和符号链接绕行。扫描有文件数与字节数上限：达到上限时结果标记为 partial（不完整），而非宣称得到完整历史。
 
