@@ -10,7 +10,7 @@ use tauri::{AppHandle, Emitter};
 use tokio::sync::{mpsc, RwLock};
 
 use super::{
-    discovery::{newest_snapshot_from_open_file, recent_jsonl_files, DEFAULT_DISCOVERY_LIMIT},
+    discovery::{newest_snapshot_from_open_file, DEFAULT_DISCOVERY_LIMIT},
     model::UsageSnapshot,
 };
 pub use crate::security::TrustedSessionsRoot;
@@ -79,11 +79,15 @@ pub fn initial_snapshot(root: &Path) -> Result<Option<UsageSnapshot>, UsageWatch
 fn initial_snapshot_from_trusted(
     root: &TrustedSessionsRoot,
 ) -> Result<Option<UsageSnapshot>, UsageWatcherError> {
-    let files = recent_jsonl_files(&root.watch_path, DEFAULT_DISCOVERY_LIMIT)
+    let files = root
+        .recent_jsonl_descendants(DEFAULT_DISCOVERY_LIMIT)
         .map_err(|_| UsageWatcherError::Access)?;
     Ok(files
         .iter()
-        .filter_map(|path| snapshot_from_changed_file(root, path))
+        .filter_map(|path| {
+            root.open_relative_jsonl(path)
+                .and_then(|file| newest_snapshot_from_open_file(file).ok().flatten())
+        })
         .max_by_key(|snapshot| snapshot.observed_at))
 }
 
@@ -268,7 +272,7 @@ pub fn debounce_deadline(
 #[cfg(test)]
 mod tests {
     use std::{
-        fs,
+        fs::{self, File},
         path::Path,
         sync::{
             atomic::{AtomicUsize, Ordering},
@@ -403,7 +407,7 @@ mod tests {
         assert_eq!(DEBOUNCE_DELAY, Duration::from_millis(150));
     }
 
-    #[cfg(any(unix, windows))]
+    #[cfg(unix)]
     #[tokio::test]
     async fn refresh_rejects_a_file_reached_through_a_symlinked_directory() {
         let temp = tempfile::tempdir().unwrap();
@@ -414,13 +418,7 @@ mod tests {
         write_snapshot(&session, "2026-07-19T00:03:00Z", 180);
         fs::create_dir_all(&sessions).unwrap();
 
-        if let Err(error) = symlink_dir(&outside, &linked) {
-            #[cfg(windows)]
-            if error.kind() == std::io::ErrorKind::PermissionDenied {
-                return;
-            }
-            panic!("failed to create directory symlink: {error}");
-        }
+        symlink_dir(&outside, &linked).expect("watcher symlink fixture setup failed");
 
         let trusted = TrustedSessionsRoot::open(&sessions).unwrap().unwrap();
         let state = UsageState::default();
@@ -431,6 +429,31 @@ mod tests {
                 .is_none()
         );
         assert!(state.current().await.is_none());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn refresh_rejects_a_file_reached_through_a_junction() {
+        let temp = tempfile::tempdir().unwrap();
+        let sessions = temp.path().join("sessions");
+        let outside = temp.path().join("outside");
+        let linked = sessions.join("linked");
+        let session = outside.join("session.jsonl");
+        write_snapshot(&session, "2026-07-19T00:03:00Z", 180);
+        fs::create_dir_all(&sessions).unwrap();
+        create_junction(&outside, &linked);
+
+        let trusted = TrustedSessionsRoot::open(&sessions).unwrap().unwrap();
+        let state = UsageState::default();
+        assert!(
+            refresh_paths(&state, &trusted, &[linked.join("session.jsonl")])
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(state.current().await.is_none());
+
+        fs::remove_dir(&linked).unwrap();
     }
 
     #[test]
@@ -453,6 +476,35 @@ mod tests {
         let seeded = super::seed_initial_state(&trusted, &state).await.unwrap();
         assert_eq!(seeded.unwrap().observed_at, 1_784_419_500);
         assert_eq!(state.current().await.unwrap().observed_at, 1_784_419_500);
+    }
+
+    #[test]
+    fn initial_snapshot_preserves_newest_modified_file_limit_with_capability_discovery() {
+        let temp = tempfile::tempdir().unwrap();
+        let sessions = temp.path().join("sessions");
+        let now = std::time::SystemTime::now();
+        for index in 0..super::DEFAULT_DISCOVERY_LIMIT {
+            let path = sessions.join(format!("old-{index:02}.jsonl"));
+            write_snapshot(&path, "2026-07-19T00:00:00Z", 10);
+            File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(now - Duration::from_secs(60))
+                .unwrap();
+        }
+        let newest = sessions.join("zz-newest.jsonl");
+        write_snapshot(&newest, "2026-07-19T00:10:00Z", 999);
+        File::options()
+            .write(true)
+            .open(newest)
+            .unwrap()
+            .set_modified(now)
+            .unwrap();
+
+        let snapshot = initial_snapshot(&sessions).unwrap().unwrap();
+
+        assert_eq!(snapshot.tokens.total_tokens, 999);
     }
 
     #[tokio::test]
@@ -513,13 +565,16 @@ mod tests {
     }
 
     #[cfg(windows)]
-    fn symlink_dir(original: &Path, link: &Path) -> std::io::Result<()> {
-        std::os::windows::fs::symlink_dir(original, link).map_err(|error| {
-            if error.raw_os_error() == Some(1314) {
-                std::io::Error::new(std::io::ErrorKind::PermissionDenied, error)
-            } else {
-                error
-            }
-        })
+    fn create_junction(target: &Path, link: &Path) {
+        let output = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .expect("watcher junction fixture setup failed");
+        assert!(
+            output.status.success(),
+            "watcher junction fixture setup failed"
+        );
     }
 }

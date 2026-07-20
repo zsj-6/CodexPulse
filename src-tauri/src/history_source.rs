@@ -62,6 +62,64 @@ struct RawTokenUsage {
     total_tokens: Option<u64>,
 }
 
+struct SessionScan {
+    observations: Vec<TokenObservation>,
+    bytes_read: u64,
+    limit_reached: bool,
+}
+
+fn scan_session<R: Read>(
+    reader: R,
+    cutoff: i64,
+    max_bytes: u64,
+) -> Result<SessionScan, HistorySourceError> {
+    let mut reader = BufReader::new(reader.take(max_bytes));
+    let mut bytes_read = 0_u64;
+    let mut baseline: Option<TokenObservation> = None;
+    let mut observations = Vec::new();
+    let mut line = Vec::new();
+
+    loop {
+        line.clear();
+        let line_bytes = reader
+            .read_until(b'\n', &mut line)
+            .map_err(|_| HistorySourceError::Access)?;
+        if line_bytes == 0 {
+            break;
+        }
+        bytes_read = bytes_read
+            .checked_add(
+                u64::try_from(line_bytes).map_err(|_| HistorySourceError::ArithmeticOverflow)?,
+            )
+            .ok_or(HistorySourceError::ArithmeticOverflow)?;
+
+        if let Some(observation) = parse_observation(&line) {
+            if observation.observed_at < cutoff {
+                if baseline
+                    .as_ref()
+                    .is_none_or(|current| observation.observed_at >= current.observed_at)
+                {
+                    baseline = Some(observation);
+                }
+            } else {
+                observations.push(observation);
+            }
+        }
+        if bytes_read == max_bytes {
+            break;
+        }
+    }
+    if let Some(baseline) = baseline {
+        observations.insert(0, baseline);
+    }
+
+    Ok(SessionScan {
+        observations,
+        bytes_read,
+        limit_reached: bytes_read == max_bytes,
+    })
+}
+
 pub fn load_history(
     root: &TrustedSessionsRoot,
     cutoff: i64,
@@ -86,56 +144,15 @@ pub fn load_history(
         let Some(file) = root.open_relative_jsonl(&relative_path) else {
             continue;
         };
-        let mut reader = BufReader::new(file).take(remaining);
-        let mut baseline: Option<TokenObservation> = None;
-        let mut observations = Vec::new();
-        let mut line = Vec::new();
-
-        loop {
-            line.clear();
-            let line_bytes = reader
-                .read_until(b'\n', &mut line)
-                .map_err(|_| HistorySourceError::Access)?;
-            if line_bytes == 0 {
-                break;
-            }
-            bytes_read = bytes_read
-                .checked_add(
-                    u64::try_from(line_bytes)
-                        .map_err(|_| HistorySourceError::ArithmeticOverflow)?,
-                )
-                .ok_or(HistorySourceError::ArithmeticOverflow)?;
-
-            let Some(observation) = parse_observation(&line) else {
-                if bytes_read == limits.max_bytes {
-                    partial = true;
-                    break;
-                }
-                continue;
-            };
-            if observation.observed_at < cutoff {
-                if baseline
-                    .as_ref()
-                    .is_none_or(|current| observation.observed_at >= current.observed_at)
-                {
-                    baseline = Some(observation);
-                }
-            } else {
-                observations.push(observation);
-            }
-
-            if bytes_read == limits.max_bytes {
-                partial = true;
-                break;
-            }
+        let scan = scan_session(file, cutoff, remaining)?;
+        bytes_read = bytes_read
+            .checked_add(scan.bytes_read)
+            .ok_or(HistorySourceError::ArithmeticOverflow)?;
+        if !scan.observations.is_empty() {
+            sessions.push(scan.observations);
         }
-        if let Some(baseline) = baseline {
-            observations.insert(0, baseline);
-        }
-        if !observations.is_empty() {
-            sessions.push(observations);
-        }
-        if partial && bytes_read == limits.max_bytes {
+        if scan.limit_reached {
+            partial = true;
             break;
         }
     }
@@ -170,9 +187,18 @@ fn contains_marker(haystack: &[u8], needle: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::{error::Error, fs, path::Path};
+    use std::{
+        cell::Cell,
+        error::Error,
+        fs,
+        io::{Cursor, Read},
+        path::Path,
+        rc::Rc,
+    };
 
-    use super::{load_history, HistoryLimits, HistorySourceError, PARTIAL_HISTORY_DIAGNOSTIC};
+    use super::{
+        load_history, scan_session, HistoryLimits, HistorySourceError, PARTIAL_HISTORY_DIAGNOSTIC,
+    };
     use crate::security::TrustedSessionsRoot;
 
     fn write_fixture(path: impl AsRef<Path>, contents: &str) {
@@ -399,5 +425,35 @@ mod tests {
                 max_bytes: 1_073_741_824,
             }
         );
+    }
+
+    struct CountingReader {
+        inner: Cursor<Vec<u8>>,
+        bytes_read: Rc<Cell<usize>>,
+    }
+
+    impl Read for CountingReader {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            let read = self.inner.read(buffer)?;
+            self.bytes_read.set(self.bytes_read.get() + read);
+            Ok(read)
+        }
+    }
+
+    #[test]
+    fn byte_limit_caps_actual_underlying_reads_before_buffering() {
+        let record = token_record("2026-07-19T00:00:00Z", 10);
+        let bytes_read = Rc::new(Cell::new(0));
+        let reader = CountingReader {
+            inner: Cursor::new(record.repeat(100).into_bytes()),
+            bytes_read: Rc::clone(&bytes_read),
+        };
+        let max_bytes = 17_u64;
+
+        let scan = scan_session(reader, 0, max_bytes).unwrap();
+
+        assert!(scan.limit_reached);
+        assert_eq!(scan.bytes_read, max_bytes);
+        assert!(bytes_read.get() <= usize::try_from(max_bytes).unwrap());
     }
 }
