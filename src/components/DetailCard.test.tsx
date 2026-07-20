@@ -15,6 +15,13 @@ const usage: UsageSnapshot = {
   stale: false,
 };
 
+const shortWindowOnlyUsage: UsageSnapshot = {
+  ...usage,
+  windows: [
+    { id: "short", usedPercent: 25, remainingPercent: 75, windowMinutes: 300, resetsAt: 1_800_000_000 },
+  ],
+};
+
 const history: TokenHistoryState = {
   status: "ready",
   refreshing: false,
@@ -111,5 +118,46 @@ describe("DetailCard", () => {
     expect(screen.getByText("当前会话 Token")).toBeInTheDocument();
     expect(screen.queryByText("今日消耗 Token")).not.toBeInTheDocument();
     expect(screen.getByText("暂无每周额度周期，当前仅显示会话 Token。")).toBeInTheDocument();
+  });
+
+  it("hides every allowance and history value when only a short window remains", () => {
+    render(<ControlledDetail snapshot={shortWindowOnlyUsage} />);
+
+    expect(screen.queryAllByTestId("allowance-window")).toHaveLength(0);
+    expect(screen.queryByText("今日消耗 Token")).not.toBeInTheDocument();
+    expect(screen.getByText("当前会话 Token").parentElement).toHaveTextContent("1,200");
+    expect(screen.getByText("暂无每周额度周期，当前仅显示会话 Token。")).toBeInTheDocument();
+  });
+
+  it("restores focus to overview when the keyboard-focused active tab disappears", () => {
+    const { rerender } = render(<ControlledDetail snapshot={usage} initialView="trend" />);
+    const trendTab = screen.getAllByRole("tab")[1];
+    trendTab.focus();
+    expect(trendTab).toHaveFocus();
+
+    rerender(<ControlledDetail snapshot={shortWindowOnlyUsage} initialView="trend" />);
+
+    expect(screen.getAllByRole("tab")).toHaveLength(1);
+    expect(screen.getByRole("tab")).toHaveFocus();
+  });
+
+  it("does not steal focus when weekly loss happens outside the tablist", () => {
+    const { rerender } = render(
+      <>
+        <button type="button">Outside target</button>
+        <ControlledDetail snapshot={usage} initialView="trend" />
+      </>,
+    );
+    const outside = screen.getByRole("button", { name: "Outside target" });
+    outside.focus();
+
+    rerender(
+      <>
+        <button type="button">Outside target</button>
+        <ControlledDetail snapshot={shortWindowOnlyUsage} initialView="trend" />
+      </>,
+    );
+
+    expect(outside).toHaveFocus();
   });
 });

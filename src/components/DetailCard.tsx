@@ -1,4 +1,4 @@
-import { useEffect, useRef, type KeyboardEvent } from "react";
+import { useLayoutEffect, useRef, type KeyboardEvent } from "react";
 import type { TokenHistoryState } from "../hooks/useTokenHistory";
 import type { UsageSnapshot } from "../model/usage";
 import { AllowanceBar } from "./AllowanceBar";
@@ -37,10 +37,13 @@ export function DetailCard({ snapshot, history, view, onViewChange }: DetailCard
   const tabs = weeklyWindow ? TABS : TABS.slice(0, 1);
   const activeView = weeklyWindow ? view : "overview";
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const tablistHadFocus = useRef(false);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (weeklyWindow || view === "overview") return;
+    const restoreFocus = tablistHadFocus.current;
     onViewChange("overview");
+    if (restoreFocus) tabRefs.current[0]?.focus();
   }, [onViewChange, view, weeklyWindow]);
 
   const selectView = (next: DetailView, focus = false) => {
@@ -74,7 +77,16 @@ export function DetailCard({ snapshot, history, view, onViewChange }: DetailCard
         </span>
       </header>
 
-      <div className="detail-tabs" role="tablist" aria-label="Token 统计视图" data-no-drag="">
+      <div
+        className="detail-tabs"
+        role="tablist"
+        aria-label="Token 统计视图"
+        data-no-drag=""
+        onFocusCapture={() => { tablistHadFocus.current = true; }}
+        onBlurCapture={(event) => {
+          if (!event.currentTarget.contains(event.relatedTarget)) tablistHadFocus.current = false;
+        }}
+      >
         {tabs.map((tab, index) => (
           <button
             key={tab.id}
@@ -108,9 +120,11 @@ export function DetailCard({ snapshot, history, view, onViewChange }: DetailCard
               history={history}
               weeklyAvailable={Boolean(weeklyWindow)}
             />
-            <div className="detail-card__windows">
-              {snapshot.windows.map((window) => <AllowanceBar key={window.id} window={window} />)}
-            </div>
+            {weeklyWindow ? (
+              <div className="detail-card__windows">
+                {snapshot.windows.map((window) => <AllowanceBar key={window.id} window={window} />)}
+              </div>
+            ) : null}
           </>
         ) : null}
         {activeView === "trend" ? (
