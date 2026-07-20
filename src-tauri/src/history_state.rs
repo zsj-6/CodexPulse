@@ -330,17 +330,17 @@ impl TokenHistoryState {
                 }
             };
 
-            let (flight, snapshot) = match action {
+            let (flight, completion) = match action {
                 HistoryAction::Retry => continue,
                 HistoryAction::Return(result) => return Ok(result),
                 HistoryAction::Wait(flight) => {
-                    let snapshot = flight.wait().await?;
-                    (flight, snapshot)
+                    let completion = flight.wait().await;
+                    (flight, completion)
                 }
                 HistoryAction::LaunchAndWait { root, flight } => {
                     self.spawn_refresh(root, flight.clone());
-                    let snapshot = flight.wait().await?;
-                    (flight, snapshot)
+                    let completion = flight.wait().await;
+                    (flight, completion)
                 }
                 HistoryAction::LaunchAndReturn {
                     root,
@@ -361,6 +361,7 @@ impl TokenHistoryState {
             if flight.key != key {
                 continue;
             }
+            let snapshot = completion?;
             return Ok(TokenHistoryResult::Ready {
                 snapshot,
                 refreshing: false,
@@ -491,7 +492,7 @@ mod tests {
 
     use super::{
         HistoryScanner, RefreshFlight, RefreshKey, RequestKey, TokenHistoryResult,
-        TokenHistoryState,
+        TokenHistoryState, LOAD_ERROR,
     };
 
     const DAY: i64 = 86_400;
@@ -854,5 +855,72 @@ mod tests {
         })
         .await;
         assert!(refreshed.is_ok(), "replacement cache never became current");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn different_key_waiter_ignores_stale_flight_error_and_gets_successor() {
+        let (state, mut entered, permits) =
+            controlled_state([Err(HistorySourceError::Access), Ok(load(20))]);
+        let first_state = state.clone();
+        let first = tokio::spawn(async move { first_state.get(TODAY, TOMORROW, RESET).await });
+        assert_eq!(entered.recv().await, Some(1));
+
+        let second_request = RequestKey {
+            today_start_at: TOMORROW,
+            tomorrow_start_at: TOMORROW + DAY,
+            weekly_resets_at: RESET + DAY,
+        };
+        let second_state = state.clone();
+        let second = tokio::spawn(async move {
+            second_state
+                .get(
+                    second_request.today_start_at,
+                    second_request.tomorrow_start_at,
+                    second_request.weekly_resets_at,
+                )
+                .await
+        });
+        loop {
+            let pending = state
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .pending;
+            if pending.is_some_and(|key| key.request == second_request) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+
+        permits.send(()).unwrap();
+        assert_eq!(entered.recv().await, Some(2));
+        permits.send(()).unwrap();
+
+        assert_eq!(first.await.unwrap().unwrap_err(), LOAD_ERROR);
+        let TokenHistoryResult::Ready {
+            snapshot,
+            refreshing,
+        } = second.await.unwrap().unwrap()
+        else {
+            panic!("successor key was unavailable")
+        };
+        assert_eq!(snapshot.cycles[0].end_at, RESET + DAY);
+        assert!(!refreshing);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn latest_generation_waiter_ignores_stale_flight_error_and_gets_successor() {
+        let (state, mut entered, permits) =
+            controlled_state([Err(HistorySourceError::Access), Ok(load(20))]);
+        let request_state = state.clone();
+        let request = tokio::spawn(async move { request_state.get(TODAY, TOMORROW, RESET).await });
+        assert_eq!(entered.recv().await, Some(1));
+
+        state.invalidate();
+        permits.send(()).unwrap();
+        assert_eq!(entered.recv().await, Some(2));
+        permits.send(()).unwrap();
+
+        assert_eq!(ready(request.await.unwrap().unwrap()), (20, false));
     }
 }
