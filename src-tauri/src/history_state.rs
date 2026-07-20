@@ -1,10 +1,10 @@
 use std::sync::{
     atomic::{AtomicU64, Ordering},
-    Arc, RwLock,
+    Arc, Mutex, RwLock,
 };
 
 use serde::Serialize;
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::watch;
 
 use crate::{
     history::{aggregate_token_history, TokenHistorySnapshot},
@@ -59,11 +59,16 @@ impl HistoryScanner for LocalHistoryScanner {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct RefreshKey {
-    generation: u64,
+struct RequestKey {
     today_start_at: i64,
     tomorrow_start_at: i64,
     weekly_resets_at: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RefreshKey {
+    generation: u64,
+    request: RequestKey,
 }
 
 struct CachedSnapshot {
@@ -73,32 +78,41 @@ struct CachedSnapshot {
 
 struct RefreshFlight {
     key: RefreshKey,
-    result: Mutex<Option<Result<TokenHistorySnapshot, String>>>,
-    notify: Notify,
+    completion: watch::Sender<Option<Result<TokenHistorySnapshot, String>>>,
 }
 
 impl RefreshFlight {
     fn new(key: RefreshKey) -> Self {
-        Self {
-            key,
-            result: Mutex::new(None),
-            notify: Notify::new(),
-        }
+        let (completion, _receiver) = watch::channel(None);
+        Self { key, completion }
     }
 
     async fn wait(&self) -> Result<TokenHistorySnapshot, String> {
+        self.wait_with_before_receive(|| {}).await
+    }
+
+    async fn wait_with_before_receive<F>(
+        &self,
+        before_receive: F,
+    ) -> Result<TokenHistorySnapshot, String>
+    where
+        F: FnOnce(),
+    {
+        let mut receiver = self.completion.subscribe();
+        before_receive();
         loop {
-            let notified = self.notify.notified();
-            if let Some(result) = self.result.lock().await.clone() {
+            if let Some(result) = receiver.borrow().clone() {
                 return result;
             }
-            notified.await;
+            receiver
+                .changed()
+                .await
+                .map_err(|_| LOAD_ERROR.to_owned())?;
         }
     }
 
-    async fn complete(&self, result: Result<TokenHistorySnapshot, String>) {
-        *self.result.lock().await = Some(result);
-        self.notify.notify_waiters();
+    fn complete(&self, result: Result<TokenHistorySnapshot, String>) {
+        self.completion.send_replace(Some(result));
     }
 }
 
@@ -106,6 +120,23 @@ impl RefreshFlight {
 struct HistoryInner {
     cached: Option<CachedSnapshot>,
     in_flight: Option<Arc<RefreshFlight>>,
+    pending: Option<RefreshKey>,
+    latest_request: Option<RequestKey>,
+}
+
+enum HistoryAction {
+    Retry,
+    Return(TokenHistoryResult),
+    Wait(Arc<RefreshFlight>),
+    LaunchAndWait {
+        root: Arc<TrustedSessionsRoot>,
+        flight: Arc<RefreshFlight>,
+    },
+    LaunchAndReturn {
+        root: Arc<TrustedSessionsRoot>,
+        flight: Arc<RefreshFlight>,
+        previous: TokenHistorySnapshot,
+    },
 }
 
 #[derive(Clone)]
@@ -143,14 +174,45 @@ impl TokenHistoryState {
     }
 
     pub(crate) fn install_root(&self, root: Arc<TrustedSessionsRoot>) {
-        *self
+        let replaced = self
             .root
             .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(root);
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .replace(root);
+        if replaced.is_some() {
+            self.invalidate();
+        }
     }
 
     pub fn invalidate(&self) {
-        self.generation.fetch_add(1, Ordering::AcqRel);
+        let generation = self
+            .generation
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
+        let launch = {
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(request) = inner.latest_request else {
+                return;
+            };
+            let key = RefreshKey {
+                generation,
+                request,
+            };
+            if inner.in_flight.is_some() {
+                inner.pending = Some(key);
+                None
+            } else {
+                let flight = Arc::new(RefreshFlight::new(key));
+                inner.in_flight = Some(flight.clone());
+                Some(flight)
+            }
+        };
+        if let Some(flight) = launch {
+            self.spawn_with_current_root(flight);
+        }
     }
 
     pub async fn get(
@@ -159,17 +221,41 @@ impl TokenHistoryState {
         tomorrow_start_at: i64,
         weekly_resets_at: i64,
     ) -> Result<TokenHistoryResult, String> {
+        self.get_with_cache_hook(today_start_at, tomorrow_start_at, weekly_resets_at, || {})
+            .await
+    }
+
+    async fn get_with_cache_hook<F>(
+        &self,
+        today_start_at: i64,
+        tomorrow_start_at: i64,
+        weekly_resets_at: i64,
+        cache_hit_hook: F,
+    ) -> Result<TokenHistoryResult, String>
+    where
+        F: Fn(),
+    {
         if tomorrow_start_at <= today_start_at {
             return Err(INVALID_TIME_RANGE_ERROR.to_owned());
         }
+
+        let request = RequestKey {
+            today_start_at,
+            tomorrow_start_at,
+            weekly_resets_at,
+        };
+        let return_previous = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .cached
+            .is_some();
 
         loop {
             let generation = self.generation.load(Ordering::Acquire);
             let key = RefreshKey {
                 generation,
-                today_start_at,
-                tomorrow_start_at,
-                weekly_resets_at,
+                request,
             };
             let root = self
                 .root
@@ -183,41 +269,92 @@ impl TokenHistoryState {
                 });
             };
 
-            let mut inner = self.inner.lock().await;
-            if let Some(cached) = inner.cached.as_ref().filter(|cached| cached.key == key) {
-                return Ok(TokenHistoryResult::Ready {
-                    snapshot: cached.snapshot.clone(),
-                    refreshing: false,
-                });
-            }
-
-            if let Some(previous) = inner.cached.as_ref().map(|cached| cached.snapshot.clone()) {
-                if inner.in_flight.is_none() {
-                    let flight = Arc::new(RefreshFlight::new(key));
-                    inner.in_flight = Some(flight.clone());
-                    drop(inner);
-                    self.spawn_refresh(root, flight);
-                }
-                return Ok(TokenHistoryResult::Ready {
-                    snapshot: previous,
-                    refreshing: true,
-                });
-            }
-
-            let (flight, should_spawn) = match inner.in_flight.as_ref() {
-                Some(flight) => (flight.clone(), false),
-                None => {
-                    let flight = Arc::new(RefreshFlight::new(key));
-                    inner.in_flight = Some(flight.clone());
-                    (flight, true)
+            let action = {
+                let mut inner = self
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if self.generation.load(Ordering::Acquire) != generation {
+                    HistoryAction::Retry
+                } else {
+                    inner.latest_request = Some(request);
+                    if let Some(cached) = inner.cached.as_ref().filter(|cached| cached.key == key) {
+                        let snapshot = cached.snapshot.clone();
+                        let refreshing = inner.in_flight.is_some();
+                        cache_hit_hook();
+                        if self.generation.load(Ordering::Acquire) != generation {
+                            HistoryAction::Retry
+                        } else {
+                            HistoryAction::Return(TokenHistoryResult::Ready {
+                                snapshot,
+                                refreshing,
+                            })
+                        }
+                    } else if let Some(flight) = inner.in_flight.as_ref().cloned() {
+                        if flight.key != key {
+                            inner.pending = Some(key);
+                        }
+                        if return_previous {
+                            if let Some(previous) =
+                                inner.cached.as_ref().map(|cached| cached.snapshot.clone())
+                            {
+                                HistoryAction::Return(TokenHistoryResult::Ready {
+                                    snapshot: previous,
+                                    refreshing: true,
+                                })
+                            } else {
+                                HistoryAction::Wait(flight)
+                            }
+                        } else {
+                            HistoryAction::Wait(flight)
+                        }
+                    } else {
+                        let flight = Arc::new(RefreshFlight::new(key));
+                        inner.in_flight = Some(flight.clone());
+                        if return_previous {
+                            if let Some(previous) =
+                                inner.cached.as_ref().map(|cached| cached.snapshot.clone())
+                            {
+                                HistoryAction::LaunchAndReturn {
+                                    root,
+                                    flight,
+                                    previous,
+                                }
+                            } else {
+                                HistoryAction::LaunchAndWait { root, flight }
+                            }
+                        } else {
+                            HistoryAction::LaunchAndWait { root, flight }
+                        }
+                    }
                 }
             };
-            drop(inner);
-            if should_spawn {
-                self.spawn_refresh(root, flight.clone());
-            }
 
-            let snapshot = flight.wait().await?;
+            let (flight, snapshot) = match action {
+                HistoryAction::Retry => continue,
+                HistoryAction::Return(result) => return Ok(result),
+                HistoryAction::Wait(flight) => {
+                    let snapshot = flight.wait().await?;
+                    (flight, snapshot)
+                }
+                HistoryAction::LaunchAndWait { root, flight } => {
+                    self.spawn_refresh(root, flight.clone());
+                    let snapshot = flight.wait().await?;
+                    (flight, snapshot)
+                }
+                HistoryAction::LaunchAndReturn {
+                    root,
+                    flight,
+                    previous,
+                } => {
+                    self.spawn_refresh(root, flight);
+                    return Ok(TokenHistoryResult::Ready {
+                        snapshot: previous,
+                        refreshing: true,
+                    });
+                }
+            };
+
             if self.generation.load(Ordering::Acquire) != flight.key.generation {
                 continue;
             }
@@ -231,6 +368,30 @@ impl TokenHistoryState {
         }
     }
 
+    fn spawn_with_current_root(&self, flight: Arc<RefreshFlight>) {
+        let root = self
+            .root
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(root) = root {
+            self.spawn_refresh(root, flight);
+        } else {
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if inner
+                .in_flight
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &flight))
+            {
+                inner.in_flight = None;
+                inner.pending = Some(flight.key);
+            }
+        }
+    }
+
     fn spawn_refresh(&self, root: Arc<TrustedSessionsRoot>, flight: Arc<RefreshFlight>) {
         let state = self.clone();
         tokio::spawn(async move {
@@ -239,6 +400,7 @@ impl TokenHistoryState {
             let key = flight.key;
             let result = tokio::task::spawn_blocking(move || {
                 let cutoff = key
+                    .request
                     .weekly_resets_at
                     .checked_sub(HISTORY_DAYS * DAY_SECONDS)
                     .ok_or_else(|| "token history arithmetic overflow".to_owned())?;
@@ -247,9 +409,9 @@ impl TokenHistoryState {
                     .map_err(|_| LOAD_ERROR.to_owned())?;
                 let mut snapshot = aggregate_token_history(
                     &load.sessions,
-                    key.today_start_at,
-                    key.tomorrow_start_at,
-                    key.weekly_resets_at,
+                    key.request.today_start_at,
+                    key.request.tomorrow_start_at,
+                    key.request.weekly_resets_at,
                 )
                 .map_err(|error| error.to_string())?;
                 snapshot.partial = load.partial;
@@ -258,23 +420,54 @@ impl TokenHistoryState {
             .await
             .unwrap_or_else(|_| Err(LOAD_ERROR.to_owned()));
 
-            let mut inner = state.inner.lock().await;
-            if result.is_ok() && state.generation.load(Ordering::Acquire) == key.generation {
-                inner.cached = result
+            let next = {
+                let mut inner = state
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if result.is_ok() && state.generation.load(Ordering::Acquire) == key.generation {
+                    inner.cached = result
+                        .as_ref()
+                        .ok()
+                        .cloned()
+                        .map(|snapshot| CachedSnapshot { key, snapshot });
+                }
+                if inner
+                    .in_flight
                     .as_ref()
-                    .ok()
-                    .cloned()
-                    .map(|snapshot| CachedSnapshot { key, snapshot });
+                    .is_some_and(|current| Arc::ptr_eq(current, &flight))
+                {
+                    inner.in_flight = None;
+                }
+                let current_generation = state.generation.load(Ordering::Acquire);
+                let desired = inner.pending.take().or_else(|| {
+                    if current_generation != key.generation {
+                        inner.latest_request.map(|request| RefreshKey {
+                            generation: current_generation,
+                            request,
+                        })
+                    } else {
+                        None
+                    }
+                });
+                desired.and_then(|next_key| {
+                    if inner
+                        .cached
+                        .as_ref()
+                        .is_some_and(|cached| cached.key == next_key)
+                    {
+                        None
+                    } else {
+                        let next = Arc::new(RefreshFlight::new(next_key));
+                        inner.in_flight = Some(next.clone());
+                        Some(next)
+                    }
+                })
+            };
+            flight.complete(result);
+            if let Some(next) = next {
+                state.spawn_with_current_root(next);
             }
-            if inner
-                .in_flight
-                .as_ref()
-                .is_some_and(|current| Arc::ptr_eq(current, &flight))
-            {
-                inner.in_flight = None;
-            }
-            drop(inner);
-            flight.complete(result).await;
         });
     }
 }
@@ -284,8 +477,8 @@ mod tests {
     use std::{
         collections::VecDeque,
         sync::{
-            atomic::{AtomicUsize, Ordering},
-            Arc, Mutex,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+            mpsc as std_mpsc, Arc, Mutex,
         },
         time::Duration,
     };
@@ -296,7 +489,10 @@ mod tests {
         security::TrustedSessionsRoot,
     };
 
-    use super::{HistoryScanner, TokenHistoryResult, TokenHistoryState};
+    use super::{
+        HistoryScanner, RefreshFlight, RefreshKey, RequestKey, TokenHistoryResult,
+        TokenHistoryState,
+    };
 
     const DAY: i64 = 86_400;
     const TODAY: i64 = 100 * DAY;
@@ -345,12 +541,61 @@ mod tests {
         }
     }
 
-    fn state(scanner: Arc<ScriptedScanner>) -> TokenHistoryState {
+    fn state(scanner: Arc<dyn HistoryScanner>) -> TokenHistoryState {
         let temp = tempfile::tempdir().unwrap();
         let sessions = temp.path().join("sessions");
         std::fs::create_dir_all(&sessions).unwrap();
         let root = Arc::new(TrustedSessionsRoot::open(&sessions).unwrap().unwrap());
         TokenHistoryState::new(Some(root), HistoryLimits::default(), scanner)
+    }
+
+    struct ControlledScanner {
+        calls: AtomicUsize,
+        entered: tokio::sync::mpsc::UnboundedSender<usize>,
+        permits: Mutex<std_mpsc::Receiver<()>>,
+        results: Mutex<VecDeque<Result<HistoryLoad, HistorySourceError>>>,
+    }
+
+    impl HistoryScanner for ControlledScanner {
+        fn scan(
+            &self,
+            _root: &TrustedSessionsRoot,
+            _cutoff: i64,
+            _limits: HistoryLimits,
+        ) -> Result<HistoryLoad, HistorySourceError> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            self.entered.send(call).unwrap();
+            self.permits.lock().unwrap().recv().unwrap();
+            self.results.lock().unwrap().pop_front().unwrap()
+        }
+    }
+
+    fn controlled_state(
+        results: impl IntoIterator<Item = Result<HistoryLoad, HistorySourceError>>,
+    ) -> (
+        TokenHistoryState,
+        tokio::sync::mpsc::UnboundedReceiver<usize>,
+        std_mpsc::Sender<()>,
+    ) {
+        let (entered, entered_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (permit_tx, permits) = std_mpsc::channel();
+        let scanner = Arc::new(ControlledScanner {
+            calls: AtomicUsize::new(0),
+            entered,
+            permits: Mutex::new(permits),
+            results: Mutex::new(results.into_iter().collect()),
+        });
+        (state(scanner), entered_rx, permit_tx)
+    }
+
+    fn snapshot(total_tokens: u64) -> crate::history::TokenHistorySnapshot {
+        crate::history::aggregate_token_history(
+            &load(total_tokens).sessions,
+            TODAY,
+            TOMORROW,
+            RESET,
+        )
+        .unwrap()
     }
 
     fn ready(result: TokenHistoryResult) -> (u64, bool) {
@@ -453,5 +698,161 @@ mod tests {
             ready(state.get(TODAY, TOMORROW, RESET).await.unwrap()),
             (12, true)
         );
+    }
+
+    #[tokio::test]
+    async fn completion_before_the_first_receive_poll_is_retained() {
+        let key = RefreshKey {
+            generation: 0,
+            request: RequestKey {
+                today_start_at: TODAY,
+                tomorrow_start_at: TOMORROW,
+                weekly_resets_at: RESET,
+            },
+        };
+        let flight = Arc::new(RefreshFlight::new(key));
+        let completion = flight.clone();
+
+        let result = tokio::time::timeout(
+            Duration::from_millis(100),
+            flight.wait_with_before_receive(move || {
+                completion.complete(Ok(snapshot(12)));
+            }),
+        )
+        .await
+        .expect("completion sent before receive polling was lost")
+        .unwrap();
+
+        assert_eq!(result.today_tokens, 12);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn invalidation_between_cache_check_and_return_never_reports_fresh() {
+        let (state, mut entered, permits) = controlled_state([Ok(load(12)), Ok(load(20))]);
+        let first_state = state.clone();
+        let first = tokio::spawn(async move { first_state.get(TODAY, TOMORROW, RESET).await });
+        assert_eq!(entered.recv().await, Some(1));
+        permits.send(()).unwrap();
+        assert_eq!(ready(first.await.unwrap().unwrap()), (12, false));
+
+        let hook_ran = Arc::new(AtomicBool::new(false));
+        let hook_state = state.clone();
+        let hook_flag = hook_ran.clone();
+        let runtime = tokio::runtime::Handle::current();
+        let result = state
+            .get_with_cache_hook(TODAY, TOMORROW, RESET, move || {
+                if hook_flag.swap(true, Ordering::SeqCst) {
+                    return;
+                }
+                let before = hook_state.generation.load(Ordering::Acquire);
+                let invalidating = hook_state.clone();
+                runtime.spawn(async move { invalidating.invalidate() });
+                while hook_state.generation.load(Ordering::Acquire) == before {
+                    std::thread::yield_now();
+                }
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(ready(result), (12, true));
+        assert_eq!(entered.recv().await, Some(2));
+        permits.send(()).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn invalidation_during_a_flight_automatically_runs_the_latest_generation() {
+        let (state, mut entered, permits) = controlled_state([Ok(load(12)), Ok(load(20))]);
+        let request_state = state.clone();
+        let request = tokio::spawn(async move { request_state.get(TODAY, TOMORROW, RESET).await });
+        assert_eq!(entered.recv().await, Some(1));
+
+        state.invalidate();
+        state.invalidate();
+        permits.send(()).unwrap();
+        assert_eq!(entered.recv().await, Some(2));
+        permits.send(()).unwrap();
+
+        assert_eq!(ready(request.await.unwrap().unwrap()), (20, false));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_different_keys_compute_and_cache_the_latest_key() {
+        let (state, mut entered, permits) = controlled_state([Ok(load(12)), Ok(load(20))]);
+        let first_state = state.clone();
+        let first = tokio::spawn(async move { first_state.get(TODAY, TOMORROW, RESET).await });
+        assert_eq!(entered.recv().await, Some(1));
+
+        let second_state = state.clone();
+        let second = tokio::spawn(async move {
+            second_state
+                .get(TOMORROW, TOMORROW + DAY, RESET + DAY)
+                .await
+        });
+        tokio::task::yield_now().await;
+        permits.send(()).unwrap();
+        assert_eq!(entered.recv().await, Some(2));
+        permits.send(()).unwrap();
+
+        assert_eq!(ready(first.await.unwrap().unwrap()), (12, false));
+        let second_result = second.await.unwrap().unwrap();
+        let TokenHistoryResult::Ready {
+            snapshot,
+            refreshing,
+        } = second_result
+        else {
+            panic!("latest key was unavailable")
+        };
+        assert_eq!(snapshot.today_tokens, 0);
+        assert_eq!(snapshot.cycles[0].end_at, RESET + DAY);
+        assert!(!refreshing);
+        assert_eq!(
+            ready(
+                state
+                    .get(TOMORROW, TOMORROW + DAY, RESET + DAY)
+                    .await
+                    .unwrap()
+            ),
+            (0, false)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn replacing_the_trusted_root_invalidates_and_refreshes_cached_history() {
+        let (state, mut entered, permits) = controlled_state([Ok(load(12)), Ok(load(20))]);
+        let first_state = state.clone();
+        let first = tokio::spawn(async move { first_state.get(TODAY, TOMORROW, RESET).await });
+        assert_eq!(entered.recv().await, Some(1));
+        permits.send(()).unwrap();
+        assert_eq!(ready(first.await.unwrap().unwrap()), (12, false));
+
+        let temp = tempfile::tempdir().unwrap();
+        let replacement = temp.path().join("replacement-sessions");
+        std::fs::create_dir_all(&replacement).unwrap();
+        state.install_root(Arc::new(
+            TrustedSessionsRoot::open(&replacement).unwrap().unwrap(),
+        ));
+
+        assert_eq!(
+            tokio::time::timeout(Duration::from_millis(100), entered.recv())
+                .await
+                .expect("root replacement did not start a refresh"),
+            Some(2)
+        );
+        assert_eq!(
+            ready(state.get(TODAY, TOMORROW, RESET).await.unwrap()),
+            (12, true)
+        );
+        permits.send(()).unwrap();
+        let refreshed = tokio::time::timeout(Duration::from_millis(100), async {
+            loop {
+                let result = state.get(TODAY, TOMORROW, RESET).await.unwrap();
+                if ready(result) == (20, false) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(refreshed.is_ok(), "replacement cache never became current");
     }
 }
