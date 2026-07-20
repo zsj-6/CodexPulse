@@ -5,6 +5,7 @@ import { Capsule } from "../components/Capsule";
 import { DetailCard } from "../components/DetailCard";
 import { useAutoCollapse } from "../hooks/useAutoCollapse";
 import { useAppSettings } from "../hooks/useAppSettings";
+import { useTokenHistory } from "../hooks/useTokenHistory";
 import { useUsageSnapshot } from "../hooks/useUsageSnapshot";
 import { resizeCapsuleWindow } from "../hooks/windowSizing";
 import { selectConstrainedWindow } from "../model/usage";
@@ -19,6 +20,7 @@ const WINDOW_DRAG_HOLD_MS = 200;
 
 export default function App() {
   const snapshot = useUsageSnapshot();
+  useTokenHistory(snapshot);
   const { settings, updateAppearance, setAutostart, error } = useAppSettings();
   const [expanded, setExpanded] = useState(false);
   const [settingsFocusRequest, setSettingsFocusRequest] = useState(0);

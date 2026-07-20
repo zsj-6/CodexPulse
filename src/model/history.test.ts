@@ -1,0 +1,61 @@
+import { describe, expect, it } from "vitest";
+import {
+  HISTORY_CYCLE_COUNT,
+  HISTORY_DAYS_PER_CYCLE,
+  parseTokenHistoryResult,
+  type TokenHistorySnapshot,
+} from "./history";
+
+function snapshot(): TokenHistorySnapshot {
+  const cycleEnd = 1_800_000_000;
+  return {
+    todayTokens: 42,
+    observedAt: cycleEnd - 1,
+    partial: false,
+    cycles: Array.from({ length: HISTORY_CYCLE_COUNT }, (_, cycleIndex) => {
+      const endAt = cycleEnd - cycleIndex * 7 * 86_400;
+      const startAt = endAt - 7 * 86_400;
+      return {
+        startAt,
+        endAt,
+        totalTokens: cycleIndex,
+        days: Array.from({ length: HISTORY_DAYS_PER_CYCLE }, (_, dayIndex) => ({
+          startAt: startAt + dayIndex * 86_400,
+          tokens: cycleIndex === 0 && dayIndex === 6 ? null : dayIndex,
+        })),
+      };
+    }),
+  };
+}
+
+describe("token history contract", () => {
+  it("accepts the camelCase ready payload with exactly twelve seven-day cycles", () => {
+    const result = parseTokenHistoryResult({ status: "ready", snapshot: snapshot(), refreshing: false });
+
+    expect(result).toMatchObject({ status: "ready", refreshing: false });
+    if (result.status === "ready") {
+      expect(result.snapshot.cycles).toHaveLength(12);
+      expect(result.snapshot.cycles.every((cycle) => cycle.days.length === 7)).toBe(true);
+    }
+  });
+
+  it("normalizes missing future token values to null", () => {
+    const value = snapshot();
+    delete (value.cycles[0].days[6] as { tokens?: number | null }).tokens;
+
+    const result = parseTokenHistoryResult({ status: "ready", snapshot: value, refreshing: true });
+
+    expect(result).toMatchObject({ status: "ready", refreshing: true });
+    if (result.status === "ready") expect(result.snapshot.cycles[0].days[6].tokens).toBeNull();
+  });
+
+  it("rejects malformed payloads rather than accepting unsafe numeric values", () => {
+    const value = snapshot();
+    value.cycles.pop();
+    value.todayTokens = Number.POSITIVE_INFINITY;
+
+    expect(() => parseTokenHistoryResult({ status: "ready", snapshot: value, refreshing: false })).toThrow();
+    expect(() => parseTokenHistoryResult({ status: "ready", snapshot: snapshot(), refreshing: "false" })).toThrow();
+    expect(() => parseTokenHistoryResult({ status: "unavailable", reason: "unknown" })).toThrow();
+  });
+});

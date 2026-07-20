@@ -1,0 +1,109 @@
+import { act, renderHook, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { invoke } from "@tauri-apps/api/core";
+import type { UsageSnapshot } from "../model/usage";
+import { localMidnightRange, useTokenHistory } from "./useTokenHistory";
+
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
+
+const usage: UsageSnapshot = {
+  windows: [{ id: "weekly", usedPercent: 5, remainingPercent: 95, windowMinutes: 10_080, resetsAt: 1_800_000_000 }],
+  tokens: { inputTokens: 1, cachedInputTokens: 2, outputTokens: 3, reasoningOutputTokens: 4, totalTokens: 10 },
+  observedAt: 1_700_000_000,
+  stale: false,
+};
+
+function ready(todayTokens = 42, refreshing = false) {
+  const endAt = 1_800_000_000;
+  return {
+    status: "ready",
+    refreshing,
+    snapshot: {
+      todayTokens,
+      observedAt: endAt - 1,
+      partial: false,
+      cycles: Array.from({ length: 12 }, (_, cycleIndex) => {
+        const cycleEnd = endAt - cycleIndex * 7 * 86_400;
+        const startAt = cycleEnd - 7 * 86_400;
+        return {
+          startAt,
+          endAt: cycleEnd,
+          totalTokens: cycleIndex,
+          days: Array.from({ length: 7 }, (_, dayIndex) => ({ startAt: startAt + dayIndex * 86_400, tokens: dayIndex })),
+        };
+      }),
+    },
+  };
+}
+
+describe("useTokenHistory", () => {
+  beforeEach(() => vi.clearAllMocks());
+  afterEach(() => vi.useRealTimers());
+
+  it("uses consecutive local calendar midnights rather than a fixed millisecond day", () => {
+    const date = new Date(2026, 2, 8, 12);
+    const range = localMidnightRange(date);
+
+    expect(range).toEqual({
+      todayStartAt: new Date(2026, 2, 8).getTime() / 1_000,
+      tomorrowStartAt: new Date(2026, 2, 9).getTime() / 1_000,
+    });
+  });
+
+  it("keeps loading until the first validated response arrives and passes only native command arguments", async () => {
+    vi.mocked(invoke).mockResolvedValue(ready());
+    const { result } = renderHook(() => useTokenHistory(usage));
+
+    expect(result.current).toEqual({ status: "loading" });
+    await waitFor(() => expect(result.current).toMatchObject({ status: "ready", refreshing: false }));
+    expect(invoke).toHaveBeenCalledWith("get_token_history", {
+      todayStartAt: expect.any(Number),
+      tomorrowStartAt: expect.any(Number),
+    });
+  });
+
+  it("retries a native refreshing response until it becomes current", async () => {
+    vi.useFakeTimers();
+    vi.mocked(invoke).mockResolvedValueOnce(ready(10, true)).mockResolvedValueOnce(ready(20, false));
+    const { result } = renderHook(() => useTokenHistory(usage));
+
+    await act(async () => Promise.resolve());
+    expect(result.current).toMatchObject({ status: "ready", refreshing: true });
+    await act(async () => { await vi.advanceTimersByTimeAsync(200); });
+    expect(result.current).toMatchObject({ status: "ready", refreshing: false, snapshot: { todayTokens: 20 } });
+    expect(invoke).toHaveBeenCalledTimes(2);
+  });
+
+  it("retains ready data while an allowance update starts a refresh", async () => {
+    let resolveSecond: ((value: ReturnType<typeof ready>) => void) | undefined;
+    vi.mocked(invoke).mockResolvedValueOnce(ready(10)).mockReturnValueOnce(new Promise((resolve) => { resolveSecond = resolve; }));
+    const { result, rerender } = renderHook(({ value }) => useTokenHistory(value), { initialProps: { value: usage } });
+    await waitFor(() => expect(result.current).toMatchObject({ status: "ready", snapshot: { todayTokens: 10 } }));
+
+    rerender({ value: { ...usage, observedAt: usage.observedAt + 1 } });
+    expect(result.current).toMatchObject({ status: "ready", refreshing: true, snapshot: { todayTokens: 10 } });
+    await act(async () => resolveSecond?.(ready(20)));
+    expect(result.current).toMatchObject({ status: "ready", refreshing: false, snapshot: { todayTokens: 20 } });
+  });
+
+  it("does not allow an old request to replace the result from a newer allowance update", async () => {
+    let resolveFirst: ((value: ReturnType<typeof ready>) => void) | undefined;
+    vi.mocked(invoke).mockReturnValueOnce(new Promise((resolve) => { resolveFirst = resolve; })).mockResolvedValueOnce(ready(20));
+    const { result, rerender } = renderHook(({ value }) => useTokenHistory(value), { initialProps: { value: usage } });
+    rerender({ value: { ...usage, windows: [{ ...usage.windows[0], resetsAt: usage.windows[0].resetsAt + 1 }] } });
+    await waitFor(() => expect(result.current).toMatchObject({ status: "ready", snapshot: { todayTokens: 20 } }));
+    await act(async () => resolveFirst?.(ready(10)));
+    expect(result.current).toMatchObject({ status: "ready", snapshot: { todayTokens: 20 } });
+  });
+
+  it("uses discriminated unavailable and fixed error states without exposing invoke details", async () => {
+    vi.mocked(invoke).mockResolvedValueOnce({ status: "unavailable", reason: "sessionsUnavailable" });
+    const unavailable = renderHook(() => useTokenHistory(usage));
+    await waitFor(() => expect(unavailable.result.current).toEqual({ status: "unavailable", reason: "sessionsUnavailable" }));
+    unavailable.unmount();
+
+    vi.mocked(invoke).mockRejectedValueOnce(new Error("private filesystem path"));
+    const failed = renderHook(() => useTokenHistory(usage));
+    await waitFor(() => expect(failed.result.current).toEqual({ status: "error", message: "Token 历史记录暂时无法加载，请稍后重试。" }));
+  });
+});
