@@ -5,6 +5,7 @@ use tauri::{
     tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent},
     AppHandle, Emitter, EventId, Listener, Manager, Runtime, WindowEvent,
 };
+use thiserror::Error;
 use tokio::sync::mpsc;
 
 use crate::{
@@ -63,10 +64,14 @@ pub enum TrayAction {
     Ignore,
 }
 
+#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
+#[error("tray operation failed")]
+pub struct TrayError;
+
 pub trait TrayPort {
-    fn show(&self) -> Result<(), ()>;
-    fn hide(&self) -> Result<(), ()>;
-    fn open_settings(&self) -> Result<(), ()>;
+    fn show(&self) -> Result<(), TrayError>;
+    fn hide(&self) -> Result<(), TrayError>;
+    fn open_settings(&self) -> Result<(), TrayError>;
     fn quit(&self);
 }
 
@@ -126,22 +131,22 @@ pub fn execute_action(port: &impl TrayPort, action: TrayAction) {
 }
 
 impl<R: Runtime> TrayPort for AppHandle<R> {
-    fn show(&self) -> Result<(), ()> {
-        show_main_window(self).map_err(|_| ())
+    fn show(&self) -> Result<(), TrayError> {
+        show_main_window(self).map_err(|_| TrayError)
     }
 
-    fn hide(&self) -> Result<(), ()> {
+    fn hide(&self) -> Result<(), TrayError> {
         self.get_webview_window("main")
-            .ok_or(())?
+            .ok_or(TrayError)?
             .hide()
-            .map_err(|_| ())
+            .map_err(|_| TrayError)
     }
 
-    fn open_settings(&self) -> Result<(), ()> {
+    fn open_settings(&self) -> Result<(), TrayError> {
         let show_result = show_main_window(self);
         let emit_result = self.emit(OPEN_SETTINGS_EVENT, ());
         if show_result.is_err() || emit_result.is_err() {
-            Err(())
+            Err(TrayError)
         } else {
             Ok(())
         }
@@ -177,10 +182,10 @@ impl<R: Runtime> Drop for TrayState<R> {
     }
 }
 
-pub fn setup_tray<R: Runtime>(app: &AppHandle<R>) -> Result<TrayState<R>, ()> {
+pub fn setup_tray<R: Runtime>(app: &AppHandle<R>) -> Result<TrayState<R>, TrayError> {
     let settings = tauri::async_runtime::block_on(app.state::<SettingsState>().get());
     let show_item =
-        MenuItem::with_id(app, SHOW_ID, SHOW_LABEL, true, None::<&str>).map_err(|_| ())?;
+        MenuItem::with_id(app, SHOW_ID, SHOW_LABEL, true, None::<&str>).map_err(|_| TrayError)?;
     let autostart_item = CheckMenuItem::with_id(
         app,
         AUTOSTART_ID,
@@ -189,17 +194,17 @@ pub fn setup_tray<R: Runtime>(app: &AppHandle<R>) -> Result<TrayState<R>, ()> {
         settings.desktop.autostart,
         None::<&str>,
     )
-    .map_err(|_| ())?;
-    let settings_item =
-        MenuItem::with_id(app, SETTINGS_ID, SETTINGS_LABEL, true, None::<&str>).map_err(|_| ())?;
+    .map_err(|_| TrayError)?;
+    let settings_item = MenuItem::with_id(app, SETTINGS_ID, SETTINGS_LABEL, true, None::<&str>)
+        .map_err(|_| TrayError)?;
     let quit_item =
-        MenuItem::with_id(app, QUIT_ID, QUIT_LABEL, true, None::<&str>).map_err(|_| ())?;
+        MenuItem::with_id(app, QUIT_ID, QUIT_LABEL, true, None::<&str>).map_err(|_| TrayError)?;
     let menu = Menu::with_items(
         app,
         &[&show_item, &autostart_item, &settings_item, &quit_item],
     )
-    .map_err(|_| ())?;
-    let icon = app.default_window_icon().cloned().ok_or(())?;
+    .map_err(|_| TrayError)?;
+    let icon = app.default_window_icon().cloned().ok_or(TrayError)?;
 
     let (autostart_sender, mut autostart_receiver) = mpsc::unbounded_channel::<bool>();
     let worker_app = app.clone();
@@ -263,7 +268,7 @@ pub fn setup_tray<R: Runtime>(app: &AppHandle<R>) -> Result<TrayState<R>, ()> {
             }
         })
         .build(app)
-        .map_err(|_| ())?;
+        .map_err(|_| TrayError)?;
 
     let listener_item = autostart_item.clone();
     let settings_listener = app.listen(SETTINGS_CHANGED_EVENT, move |event| {
@@ -327,15 +332,15 @@ mod tests {
     struct FailingEnable;
 
     impl AutostartPort for FailingEnable {
-        fn is_enabled(&self) -> Result<bool, ()> {
+        fn is_enabled(&self) -> Result<bool, AutostartError> {
             Ok(false)
         }
 
-        fn enable(&self) -> Result<(), ()> {
-            Err(())
+        fn enable(&self) -> Result<(), AutostartError> {
+            Err(AutostartError)
         }
 
-        fn disable(&self) -> Result<(), ()> {
+        fn disable(&self) -> Result<(), AutostartError> {
             Ok(())
         }
     }
@@ -353,17 +358,17 @@ mod tests {
     }
 
     impl TrayPort for FakeTrayPort {
-        fn show(&self) -> Result<(), ()> {
+        fn show(&self) -> Result<(), TrayError> {
             self.calls.lock().unwrap().push("show");
             Ok(())
         }
 
-        fn hide(&self) -> Result<(), ()> {
+        fn hide(&self) -> Result<(), TrayError> {
             self.calls.lock().unwrap().push("hide");
             Ok(())
         }
 
-        fn open_settings(&self) -> Result<(), ()> {
+        fn open_settings(&self) -> Result<(), TrayError> {
             self.calls.lock().unwrap().push("open_settings");
             Ok(())
         }
