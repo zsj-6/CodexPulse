@@ -161,7 +161,7 @@ describe("useTokenHistory", () => {
     expect(result.current).toMatchObject({ status: "ready", refreshing: false, snapshot: { todayTokens: 20 } });
   });
 
-  it("does not allow an old request to replace the result from a newer allowance update", async () => {
+  it("queues a same-day allowance refresh behind its pending request", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date(2026, 0, 1, 12));
     let resolveFirst: ((value: ReturnType<typeof ready>) => void) | undefined;
@@ -172,8 +172,7 @@ describe("useTokenHistory", () => {
     const { result, rerender } = renderHook(({ value }) => useTokenHistory(value), { initialProps: { value: usage } });
     await act(async () => Promise.resolve());
 
-    vi.setSystemTime(new Date(2026, 0, 2, 12));
-    rerender({ value: { ...usage, windows: [{ ...usage.windows[0], resetsAt: usage.windows[0].resetsAt + 1 }] } });
+    rerender({ value: { ...usage, observedAt: usage.observedAt + 1 } });
     expect(invoke).toHaveBeenCalledOnce();
     await act(async () => {
       resolveFirst?.(ready(10));
@@ -182,8 +181,8 @@ describe("useTokenHistory", () => {
     });
     expect(invoke).toHaveBeenCalledTimes(2);
     expect(invoke).toHaveBeenLastCalledWith("get_token_history", {
-      todayStartAt: new Date(2026, 0, 2).getTime() / 1_000,
-      tomorrowStartAt: new Date(2026, 0, 3).getTime() / 1_000,
+      todayStartAt: new Date(2026, 0, 1).getTime() / 1_000,
+      tomorrowStartAt: new Date(2026, 0, 2).getTime() / 1_000,
     });
     await act(async () => resolveSecond?.(ready(20)));
     expect(result.current).toMatchObject({ status: "ready", snapshot: { todayTokens: 20 } });
