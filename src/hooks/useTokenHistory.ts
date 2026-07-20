@@ -25,6 +25,7 @@ interface HistoryFlight {
 interface HistoryRequestCoordinator {
   inFlight?: HistoryFlight;
   pending?: HistoryFlight;
+  desiredKey?: string;
 }
 
 export type TokenHistoryState =
@@ -63,7 +64,7 @@ function localDaySample(now: Date): LocalDaySample {
   };
 }
 
-export function useTokenHistory(usageSnapshot: UsageSnapshot | null): TokenHistoryState {
+export function useTokenHistory(usageSnapshot: UsageSnapshot | null, enabled = true): TokenHistoryState {
   const [state, setState] = useState<TokenHistoryState>({ status: "loading" });
   const requestGeneration = useRef(0);
   const requestCoordinator = useRef<HistoryRequestCoordinator>({});
@@ -71,6 +72,7 @@ export function useTokenHistory(usageSnapshot: UsageSnapshot | null): TokenHisto
   const [dayKey, setDayKey] = useState(() => localDaySample(new Date()).key);
 
   useEffect(() => {
+    if (!enabled) return;
     let active = true;
     let midnightTimer: number | undefined;
 
@@ -95,12 +97,18 @@ export function useTokenHistory(usageSnapshot: UsageSnapshot | null): TokenHisto
       if (midnightTimer !== undefined) globalThis.clearTimeout(midnightTimer);
       globalThis.clearInterval(timezoneCheck);
     };
-  }, []);
+  }, [enabled]);
 
   useEffect(() => {
     let active = true;
     let retryTimer: number | undefined;
+    let requestKey: string | undefined;
     const generation = ++requestGeneration.current;
+
+    if (!enabled) {
+      requestCoordinator.current.desiredKey = undefined;
+      return () => { active = false; };
+    }
 
     const invokeHistory = (sample: LocalDaySample, key: string): Promise<unknown> => {
       const coordinator = requestCoordinator.current;
@@ -129,6 +137,10 @@ export function useTokenHistory(usageSnapshot: UsageSnapshot | null): TokenHisto
       let pending: HistoryFlight | undefined;
       const promise = inFlight.promise.catch(() => undefined).then(() => {
         if (coordinator.pending !== pending) throw new Error("superseded token history request");
+        if (coordinator.desiredKey !== key) {
+          coordinator.pending = undefined;
+          throw new Error("cancelled token history request");
+        }
         if (coordinator.inFlight === inFlight) coordinator.inFlight = undefined;
         coordinator.pending = undefined;
         return start().promise;
@@ -145,8 +157,10 @@ export function useTokenHistory(usageSnapshot: UsageSnapshot | null): TokenHisto
     const load = async () => {
       try {
         const sample = localDaySample(new Date());
+        requestKey = `${refreshKey}:${sample.key}`;
+        requestCoordinator.current.desiredKey = requestKey;
         const result = parseTokenHistoryResult(
-          await invokeHistory(sample, `${refreshKey}:${sample.key}`),
+          await invokeHistory(sample, requestKey),
           sample.nowAtSeconds,
         );
         if (!active || requestGeneration.current !== generation) return;
@@ -168,9 +182,12 @@ export function useTokenHistory(usageSnapshot: UsageSnapshot | null): TokenHisto
     void load();
     return () => {
       active = false;
+      if (requestCoordinator.current.desiredKey === requestKey) {
+        requestCoordinator.current.desiredKey = undefined;
+      }
       if (retryTimer !== undefined) globalThis.clearTimeout(retryTimer);
     };
-  }, [dayKey, refreshKey]);
+  }, [dayKey, enabled, refreshKey]);
 
   return state;
 }

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type MouseEvent, type PointerEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type PointerEvent } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Capsule } from "../components/Capsule";
@@ -20,12 +20,14 @@ const WINDOW_DRAG_HOLD_MS = 200;
 
 export default function App() {
   const snapshot = useUsageSnapshot();
-  const history = useTokenHistory(snapshot);
   const { settings, updateAppearance, setAutostart, error } = useAppSettings();
   const [expanded, setExpanded] = useState(false);
+  const history = useTokenHistory(snapshot, expanded);
   const [detailView, setDetailView] = useState<DetailView>("overview");
+  const [measuredContentHeight, setMeasuredContentHeight] = useState<number | undefined>(undefined);
   const [settingsFocusRequest, setSettingsFocusRequest] = useState(0);
   const settingsSection = useRef<HTMLElement>(null);
+  const monitorSurface = useRef<HTMLElement>(null);
   const dragHoldTimer = useRef<number | undefined>(undefined);
   const dragPointerId = useRef<number | undefined>(undefined);
   const dragStarted = useRef(false);
@@ -104,7 +106,25 @@ export default function App() {
   }, [preferences]);
 
   useEffect(() => {
-    void resizeCapsuleWindow(expanded, preferences.scale, detailView);
+    void resizeCapsuleWindow(expanded, preferences.scale, detailView, measuredContentHeight);
+  }, [detailView, expanded, measuredContentHeight, preferences.scale]);
+
+  useLayoutEffect(() => {
+    if (!expanded) {
+      setMeasuredContentHeight(undefined);
+      return;
+    }
+    const surface = monitorSurface.current;
+    if (!surface) return;
+    const measure = () => {
+      const logicalHeight = Math.ceil(surface.scrollHeight / preferences.scale);
+      setMeasuredContentHeight((current) => current === logicalHeight ? current : logicalHeight);
+    };
+    measure();
+    if (!("ResizeObserver" in globalThis)) return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(surface);
+    return () => observer.disconnect();
   }, [detailView, expanded, preferences.scale]);
 
   useEffect(() => {
@@ -156,6 +176,7 @@ export default function App() {
 
   return (
     <main
+      ref={monitorSurface}
       className={`monitor${expanded ? " monitor--expanded" : ""}`}
       data-testid="monitor-surface"
       data-detail-view={expanded ? detailView : undefined}
@@ -173,20 +194,20 @@ export default function App() {
         onToggle={() => setExpanded((value) => !value)}
       />
       {expanded && snapshot ? (
-        <DetailCard snapshot={snapshot} history={history} onViewChange={setDetailView} />
+        <DetailCard snapshot={snapshot} history={history} view={detailView} onViewChange={setDetailView} />
       ) : null}
       {expanded ? (
         <section
           ref={settingsSection}
           className="appearance-settings"
           aria-label="Appearance settings"
-          data-no-drag=""
           tabIndex={-1}
         >
-          <label>
+          <label data-no-drag="">
             <span>Accent</span>
             <input
               aria-label="Accent color"
+              data-no-drag=""
               type="color"
               value={preferences.accent}
               onChange={(event) => {
@@ -195,10 +216,11 @@ export default function App() {
               }}
             />
           </label>
-          <label className="scale-control">
+          <label className="scale-control" data-no-drag="">
             <span>Scale <output>{Math.round(preferences.scale * 100)}%</output></span>
             <input
               aria-label="Interface scale"
+              data-no-drag=""
               type="range"
               min="75"
               max="150"
@@ -210,9 +232,10 @@ export default function App() {
               }}
             />
           </label>
-          <label className="autostart-control">
+          <label className="autostart-control" data-no-drag="">
             <input
               aria-label="开机启动"
+              data-no-drag=""
               type="checkbox"
               checked={settings.desktop.autostart}
               onChange={(event) => void setAutostart(event.currentTarget.checked)}

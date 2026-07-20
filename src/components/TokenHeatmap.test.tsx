@@ -32,11 +32,40 @@ describe("TokenHeatmap", () => {
     const grid = screen.getByRole("grid", { name: "十二周期 Token 热力图" });
     expect(grid).toHaveAttribute("aria-colcount", "12");
     expect(grid).toHaveAttribute("aria-rowcount", "7");
+    const rows = screen.getAllByRole("row");
+    expect(rows).toHaveLength(7);
+    expect(rows.every((row) => row.querySelectorAll("[role='gridcell']").length === 12)).toBe(true);
     const cells = screen.getAllByRole("gridcell");
     expect(cells).toHaveLength(84);
     expect(cells[0]).toHaveAttribute("aria-colindex", "1");
+    expect(cells[0]).toHaveAttribute("aria-rowindex", "1");
+    expect(cells[11]).toHaveAttribute("aria-colindex", "12");
+    expect(cells[11]).toHaveAttribute("aria-rowindex", "1");
     expect(cells[83]).toHaveAttribute("aria-colindex", "12");
+    expect(cells[83]).toHaveAttribute("aria-rowindex", "7");
+    expect(cells.every((cell) => cell.tabIndex === 0)).toBe(true);
     expect(cells.every((cell) => cell.hasAttribute("data-no-drag"))).toBe(true);
+  });
+
+  it("moves focus through the two-dimensional grid with arrow, Home, and End keys", () => {
+    render(<TokenHeatmap snapshot={history()} />);
+    const cells = screen.getAllByRole("gridcell");
+    const at = (row: number, column: number) => cells.find((candidate) => (
+      candidate.getAttribute("aria-rowindex") === String(row)
+      && candidate.getAttribute("aria-colindex") === String(column)
+    )) as HTMLElement;
+
+    at(4, 6).focus();
+    fireEvent.keyDown(at(4, 6), { key: "ArrowRight" });
+    expect(at(4, 7)).toHaveFocus();
+    fireEvent.keyDown(at(4, 7), { key: "ArrowDown" });
+    expect(at(5, 7)).toHaveFocus();
+    fireEvent.keyDown(at(5, 7), { key: "Home" });
+    expect(at(5, 1)).toHaveFocus();
+    fireEvent.keyDown(at(5, 1), { key: "End" });
+    expect(at(5, 12)).toHaveFocus();
+    fireEvent.keyDown(at(5, 12), { key: "ArrowUp" });
+    expect(at(4, 12)).toHaveFocus();
   });
 
   it("identifies the active cycle with text and treats future null differently from past zero", () => {
@@ -49,6 +78,11 @@ describe("TokenHeatmap", () => {
 
   it("shows the local date, cycle day, and total in hover and focus tooltips", () => {
     render(<TokenHeatmap snapshot={history()} />);
+    const status = screen.getByTestId("heatmap-tooltip-status");
+    const grid = screen.getByRole("grid", { name: "十二周期 Token 热力图" });
+    expect(status).toHaveAttribute("data-layout", "reserved");
+    expect(status).toHaveTextContent("聚焦或悬停方格查看详情");
+    expect(status.compareDocumentPosition(grid) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     const cell = screen.getAllByRole("gridcell")[0];
     fireEvent.focus(cell);
     const focused = screen.getByRole("tooltip");
@@ -56,6 +90,7 @@ describe("TokenHeatmap", () => {
     expect(focused).toHaveTextContent("0 Token");
     fireEvent.blur(cell);
     expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+    expect(status).toHaveTextContent("聚焦或悬停方格查看详情");
     fireEvent.mouseEnter(cell);
     expect(screen.getByRole("tooltip")).toBeInTheDocument();
   });

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type KeyboardEvent } from "react";
+import { useEffect, useRef, type KeyboardEvent } from "react";
 import type { TokenHistoryState } from "../hooks/useTokenHistory";
 import type { UsageSnapshot } from "../model/usage";
 import { AllowanceBar } from "./AllowanceBar";
@@ -11,7 +11,8 @@ export type DetailView = "overview" | "trend" | "heatmap";
 interface DetailCardProps {
   snapshot: UsageSnapshot;
   history: TokenHistoryState;
-  onViewChange?: (view: DetailView) => void;
+  view: DetailView;
+  onViewChange: (view: DetailView) => void;
 }
 
 const TABS: ReadonlyArray<{ id: DetailView; label: string }> = [
@@ -31,21 +32,19 @@ function HistoryState({ history }: { history: Exclude<TokenHistoryState, { statu
   return <div className={`history-state history-state--${history.status}`} role="status">{copy}</div>;
 }
 
-export function DetailCard({ snapshot, history, onViewChange }: DetailCardProps) {
+export function DetailCard({ snapshot, history, view, onViewChange }: DetailCardProps) {
   const weeklyWindow = snapshot.windows.find((window) => window.windowMinutes === 10_080);
   const tabs = weeklyWindow ? TABS : TABS.slice(0, 1);
-  const [view, setView] = useState<DetailView>("overview");
+  const activeView = weeklyWindow ? view : "overview";
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
   useEffect(() => {
     if (weeklyWindow || view === "overview") return;
-    setView("overview");
-    onViewChange?.("overview");
+    onViewChange("overview");
   }, [onViewChange, view, weeklyWindow]);
 
   const selectView = (next: DetailView, focus = false) => {
-    setView(next);
-    onViewChange?.(next);
+    onViewChange(next);
     if (focus) {
       const index = tabs.findIndex((tab) => tab.id === next);
       tabRefs.current[index]?.focus();
@@ -64,7 +63,7 @@ export function DetailCard({ snapshot, history, onViewChange }: DetailCardProps)
   };
 
   return (
-    <aside className="detail-card" aria-label="Codex 额度详情" data-view={view}>
+    <aside className="detail-card" aria-label="Codex 额度详情" data-view={activeView}>
       <header className="detail-card__header">
         <div>
           <span className="eyebrow">CODEX PULSE</span>
@@ -83,9 +82,9 @@ export function DetailCard({ snapshot, history, onViewChange }: DetailCardProps)
             id={`detail-tab-${tab.id}`}
             type="button"
             role="tab"
-            aria-selected={view === tab.id}
-            aria-controls={`detail-panel-${tab.id}`}
-            tabIndex={view === tab.id ? 0 : -1}
+            aria-selected={activeView === tab.id}
+            aria-controls="detail-panel"
+            tabIndex={activeView === tab.id ? 0 : -1}
             data-no-drag=""
             onClick={() => selectView(tab.id)}
             onKeyDown={(event) => onTabKeyDown(event, index)}
@@ -96,27 +95,28 @@ export function DetailCard({ snapshot, history, onViewChange }: DetailCardProps)
       </div>
 
       <div
-        id={`detail-panel-${view}`}
+        id="detail-panel"
         className="detail-card__panel"
         role="tabpanel"
-        aria-labelledby={`detail-tab-${view}`}
+        aria-labelledby={`detail-tab-${activeView}`}
       >
-        {view === "overview" ? (
+        {activeView === "overview" ? (
           <>
             <TokenOverview
               sessionTokens={snapshot.tokens.totalTokens}
               remainingPercent={weeklyWindow?.remainingPercent ?? null}
               history={history}
+              weeklyAvailable={Boolean(weeklyWindow)}
             />
             <div className="detail-card__windows">
               {snapshot.windows.map((window) => <AllowanceBar key={window.id} window={window} />)}
             </div>
           </>
         ) : null}
-        {view === "trend" ? (
+        {activeView === "trend" ? (
           history.status === "ready" ? <WeeklyTokenTrend cycle={history.snapshot.cycles[0]} /> : <HistoryState history={history} />
         ) : null}
-        {view === "heatmap" ? (
+        {activeView === "heatmap" ? (
           history.status === "ready" ? <TokenHeatmap snapshot={history.snapshot} /> : <HistoryState history={history} />
         ) : null}
       </div>

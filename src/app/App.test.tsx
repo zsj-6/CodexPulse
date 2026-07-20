@@ -11,6 +11,8 @@ import App from "./App";
 vi.mock("../hooks/useUsageSnapshot", () => ({ useUsageSnapshot: vi.fn() }));
 vi.mock("../hooks/useAppSettings", () => ({ useAppSettings: vi.fn() }));
 vi.mock("../hooks/useTokenHistory", () => ({ useTokenHistory: vi.fn() }));
+const sizingMocks = vi.hoisted(() => ({ resize: vi.fn() }));
+vi.mock("../hooks/windowSizing", () => ({ resizeCapsuleWindow: sizingMocks.resize }));
 const startDragging = vi.fn();
 vi.mock("@tauri-apps/api/window", () => ({ getCurrentWindow: () => ({ startDragging }) }));
 const eventMocks = vi.hoisted(() => ({ listen: vi.fn() }));
@@ -22,6 +24,18 @@ const updateAppearance = vi.fn();
 const setAutostart = vi.fn();
 const unlistenOpenSettings = vi.fn();
 let emitOpenSettings: (() => void) | undefined;
+let emitResize: (() => void) | undefined;
+const observeResize = vi.fn();
+const disconnectResize = vi.fn();
+
+class MockResizeObserver {
+  constructor(callback: ResizeObserverCallback) {
+    emitResize = () => callback([], this as unknown as ResizeObserver);
+  }
+  observe = observeResize;
+  disconnect = disconnectResize;
+  unobserve = vi.fn();
+}
 
 const SETTINGS: AppSettings = {
   schemaVersion: 1,
@@ -65,6 +79,12 @@ describe("App", () => {
   beforeEach(() => {
     localStorage.clear();
     startDragging.mockReset();
+    sizingMocks.resize.mockReset();
+    sizingMocks.resize.mockResolvedValue(undefined);
+    observeResize.mockReset();
+    disconnectResize.mockReset();
+    emitResize = undefined;
+    Object.defineProperty(globalThis, "ResizeObserver", { configurable: true, value: MockResizeObserver });
     mockUseUsageSnapshot.mockReset();
     mockUseTokenHistory.mockReset();
     updateAppearance.mockReset();
@@ -85,6 +105,7 @@ describe("App", () => {
   afterEach(() => {
     cleanup();
     vi.useRealTimers();
+    Reflect.deleteProperty(globalThis, "ResizeObserver");
   });
 
   it("shows the constrained window in the capsule and all windows when expanded", async () => {
@@ -186,6 +207,30 @@ describe("App", () => {
     expect(startDragging).not.toHaveBeenCalled();
   });
 
+  it("drags from real settings padding while labels and controls stay no-drag", () => {
+    vi.useFakeTimers();
+    mockUseUsageSnapshot.mockReturnValue(DUAL_WINDOW_SNAPSHOT);
+    render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: "展开额度详情" }));
+    const settings = screen.getByRole("region", { name: "Appearance settings" });
+
+    expect(settings).not.toHaveAttribute("data-no-drag");
+    fireEvent.pointerDown(settings, { button: 0, pointerId: 11 });
+    act(() => vi.advanceTimersByTime(200));
+    expect(startDragging).toHaveBeenCalledOnce();
+    fireEvent.pointerUp(window, { pointerId: 11 });
+
+    startDragging.mockReset();
+    const controls = Array.from(settings.querySelectorAll("label, input"));
+    expect(controls.every((control) => control.hasAttribute("data-no-drag"))).toBe(true);
+    for (const control of controls) {
+      fireEvent.pointerDown(control, { button: 0, pointerId: 12 });
+      act(() => vi.advanceTimersByTime(200));
+      fireEvent.pointerUp(window, { pointerId: 12 });
+    }
+    expect(startDragging).not.toHaveBeenCalled();
+  });
+
   it("clears the pending drag when release or cancellation happens outside the surface", () => {
     vi.useFakeTimers();
     mockUseUsageSnapshot.mockReturnValue(DUAL_WINDOW_SNAPSHOT);
@@ -254,9 +299,63 @@ describe("App", () => {
   it("loads token history from the usage snapshot and passes ready today data to the card", () => {
     mockUseUsageSnapshot.mockReturnValue(DUAL_WINDOW_SNAPSHOT);
     render(<App />);
-    expect(mockUseTokenHistory).toHaveBeenCalledWith(DUAL_WINDOW_SNAPSHOT);
+    expect(mockUseTokenHistory).toHaveBeenCalledWith(DUAL_WINDOW_SNAPSHOT, false);
     fireEvent.click(screen.getByRole("button", { name: "展开额度详情" }));
+    expect(mockUseTokenHistory).toHaveBeenLastCalledWith(DUAL_WINDOW_SNAPSHOT, true);
     expect(screen.getByText("今日消耗 Token").parentElement).toHaveTextContent("3,400");
+  });
+
+  it("measures normal-flow content, grows above target, and reports shrinkage after a tab change", () => {
+    mockUseUsageSnapshot.mockReturnValue(DUAL_WINDOW_SNAPSHOT);
+    let measuredPixels = 410;
+    render(<App />);
+    const surface = screen.getByTestId("monitor-surface");
+    Object.defineProperty(surface, "scrollHeight", { configurable: true, get: () => measuredPixels });
+
+    fireEvent.click(screen.getByRole("button", { name: "展开额度详情" }));
+    expect(observeResize).toHaveBeenCalledWith(surface);
+    act(() => emitResize?.());
+    expect(sizingMocks.resize).toHaveBeenLastCalledWith(true, 1, "overview", 410);
+
+    measuredPixels = 300;
+    fireEvent.click(screen.getByRole("tab", { name: "本周趋势" }));
+    act(() => emitResize?.());
+    expect(sizingMocks.resize).toHaveBeenLastCalledWith(true, 1, "trend", 300);
+  });
+
+  it("converts measured CSS pixels back to logical height before scaled resizing", () => {
+    mockUseUsageSnapshot.mockReturnValue(DUAL_WINDOW_SNAPSHOT);
+    mockUseAppSettings.mockReturnValue({
+      settings: { ...SETTINGS, appearance: { ...SETTINGS.appearance, scale: 1.5 } },
+      updateAppearance,
+      setAutostart,
+      error: null,
+    });
+    render(<App />);
+    const surface = screen.getByTestId("monitor-surface");
+    Object.defineProperty(surface, "scrollHeight", { configurable: true, value: 615 });
+
+    fireEvent.click(screen.getByRole("button", { name: "展开额度详情" }));
+    act(() => emitResize?.());
+
+    expect(sizingMocks.resize).toHaveBeenLastCalledWith(true, 1.5, "overview", 410);
+  });
+
+  it.each([
+    ["本周趋势", "trend"],
+    ["热力图", "heatmap"],
+  ] as const)("keeps the %s view and its sizing after collapse and reopen", (tabName, view) => {
+    mockUseUsageSnapshot.mockReturnValue(DUAL_WINDOW_SNAPSHOT);
+    render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: "展开额度详情" }));
+    fireEvent.click(screen.getByRole("tab", { name: tabName }));
+    fireEvent.click(screen.getByRole("button", { name: "收起额度详情" }));
+    sizingMocks.resize.mockClear();
+
+    fireEvent.click(screen.getByRole("button", { name: "展开额度详情" }));
+
+    expect(screen.getByRole("tab", { name: tabName })).toHaveAttribute("aria-selected", "true");
+    expect(sizingMocks.resize).toHaveBeenLastCalledWith(true, 1, view, expect.any(Number));
   });
 
   it("collapses with Escape", () => {

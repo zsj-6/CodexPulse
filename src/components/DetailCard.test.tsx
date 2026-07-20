@@ -1,8 +1,10 @@
+import { useState } from "react";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { TokenHistoryState } from "../hooks/useTokenHistory";
 import type { UsageSnapshot } from "../model/usage";
 import { DetailCard } from "./DetailCard";
+import type { DetailView } from "./DetailCard";
 
 const usage: UsageSnapshot = {
   windows: [
@@ -36,10 +38,15 @@ const history: TokenHistoryState = {
   },
 };
 
+function ControlledDetail({ snapshot = usage, initialView = "overview" }: { snapshot?: UsageSnapshot; initialView?: DetailView }) {
+  const [view, setView] = useState<DetailView>(initialView);
+  return <DetailCard snapshot={snapshot} history={history} view={view} onViewChange={setView} />;
+}
+
 describe("DetailCard", () => {
   afterEach(cleanup);
   it("renders the approved tabs and overview totals side by side", () => {
-    render(<DetailCard snapshot={usage} history={history} />);
+    render(<ControlledDetail />);
 
     expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual([
       "概览",
@@ -52,8 +59,7 @@ describe("DetailCard", () => {
   });
 
   it("supports Arrow, Home, and End navigation with roving tab focus", () => {
-    const onViewChange = vi.fn();
-    render(<DetailCard snapshot={usage} history={history} onViewChange={onViewChange} />);
+    render(<ControlledDetail />);
     const overview = screen.getByRole("tab", { name: "概览" });
     overview.focus();
 
@@ -66,19 +72,44 @@ describe("DetailCard", () => {
 
     fireEvent.keyDown(screen.getByRole("tab", { name: "热力图" }), { key: "Home" });
     expect(overview).toHaveFocus();
-    expect(onViewChange).toHaveBeenCalledWith("overview");
   });
 
-  it("returns to session-only overview when the weekly allowance disappears", () => {
-    const { rerender } = render(<DetailCard snapshot={usage} history={history} />);
+  it("keeps one stable panel target for every tab", () => {
+    render(<ControlledDetail />);
+    const tabs = screen.getAllByRole("tab");
+    expect(tabs.every((tab) => tab.getAttribute("aria-controls") === "detail-panel")).toBe(true);
+    expect(document.querySelectorAll("#detail-panel")).toHaveLength(1);
+  });
+
+  it("requests parent view changes without owning a second selected state", () => {
+    const onViewChange = vi.fn();
+    const { rerender } = render(
+      <DetailCard snapshot={usage} history={history} view="overview" onViewChange={onViewChange} />,
+    );
+
     fireEvent.click(screen.getByRole("tab", { name: "本周趋势" }));
-    expect(screen.getByRole("tabpanel", { name: "本周趋势" })).toBeInTheDocument();
+    expect(onViewChange).toHaveBeenCalledWith("trend");
+    expect(screen.getByRole("tab", { name: "概览" })).toHaveAttribute("aria-selected", "true");
 
-    rerender(<DetailCard snapshot={{ ...usage, windows: [] }} history={history} />);
+    rerender(<DetailCard snapshot={usage} history={history} view="trend" onViewChange={onViewChange} />);
+    expect(screen.getByRole("tabpanel", { name: "本周趋势" })).toHaveAttribute("id", "detail-panel");
+  });
 
-    expect(screen.getAllByRole("tab")).toHaveLength(1);
+  it("requests a parent return to session-only overview when the weekly allowance disappears", () => {
+    const onViewChange = vi.fn();
+    render(
+      <DetailCard
+        snapshot={{ ...usage, windows: [] }}
+        history={history}
+        view="trend"
+        onViewChange={onViewChange}
+      />,
+    );
+
+    expect(onViewChange).toHaveBeenCalledWith("overview");
     expect(screen.getByRole("tab", { name: "概览" })).toHaveAttribute("aria-selected", "true");
     expect(screen.getByText("当前会话 Token")).toBeInTheDocument();
+    expect(screen.queryByText("今日消耗 Token")).not.toBeInTheDocument();
     expect(screen.getByText("暂无每周额度周期，当前仅显示会话 Token。")).toBeInTheDocument();
   });
 });

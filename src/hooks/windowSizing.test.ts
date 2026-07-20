@@ -46,6 +46,12 @@ describe("window sizing", () => {
     expect(windowLogicalSize(true, 1.5, "heatmap")).toEqual({ width: 420, height: 552 });
   });
 
+  it("grows above the view target for measured normal-flow content and shrinks back to target", () => {
+    expect(windowLogicalSize(true, 1, "overview", 410)).toEqual({ width: 280, height: 410 });
+    expect(windowLogicalSize(true, 1, "overview", 300)).toEqual({ width: 280, height: 330 });
+    expect(windowLogicalSize(true, 1.5, "heatmap", 410)).toEqual({ width: 420, height: 615 });
+  });
+
   it("resizes with only a logical size and leaves position to Rust", async () => {
     await resizeCapsuleWindow(false, 1);
 
@@ -72,6 +78,26 @@ describe("window sizing", () => {
     await Promise.all([first, obsolete, latest]);
 
     expect(applied).toEqual([1, 1.5]);
+  });
+
+  it("keeps the latest measured content height when queued resize requests race", async () => {
+    const firstGate = deferred();
+    const applied: Array<number | undefined> = [];
+    const operation = vi.fn(async (_expanded: boolean, _scale: number, _view?: string, contentHeight?: number) => {
+      if (contentHeight === 380) await firstGate.promise;
+      applied.push(contentHeight);
+    });
+    const resize = createLatestWindowResizer(operation);
+
+    const first = resize(true, 1, "heatmap", 380);
+    await waitFor(() => expect(operation).toHaveBeenCalledTimes(1));
+    const obsolete = resize(true, 1, "overview", 420);
+    const latest = resize(true, 1.5, "trend", 360);
+    firstGate.resolve();
+    await Promise.all([first, obsolete, latest]);
+
+    expect(applied).toEqual([380, 360]);
+    expect(operation).toHaveBeenLastCalledWith(true, 1.5, "trend", 360);
   });
 
 });

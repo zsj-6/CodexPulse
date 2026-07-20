@@ -62,6 +62,38 @@ describe("useTokenHistory", () => {
     });
   });
 
+  it("does not invoke or schedule local-day polling while disabled, then loads when enabled", async () => {
+    vi.useFakeTimers();
+    vi.mocked(invoke).mockResolvedValue(ready());
+    const { result, rerender } = renderHook(
+      ({ enabled }) => useTokenHistory(usage, enabled),
+      { initialProps: { enabled: false } },
+    );
+
+    expect(result.current).toEqual({ status: "loading" });
+    await act(async () => { await vi.advanceTimersByTimeAsync(86_400_000); });
+    expect(invoke).not.toHaveBeenCalled();
+
+    rerender({ enabled: true });
+    await act(async () => Promise.resolve());
+    expect(invoke).toHaveBeenCalledOnce();
+  });
+
+  it("stops consuming an in-flight response when disabled", async () => {
+    let resolveInvoke: ((value: ReturnType<typeof ready>) => void) | undefined;
+    vi.mocked(invoke).mockReturnValue(new Promise((resolve) => { resolveInvoke = resolve; }));
+    const { result, rerender } = renderHook(
+      ({ enabled }) => useTokenHistory(usage, enabled),
+      { initialProps: { enabled: true } },
+    );
+    expect(invoke).toHaveBeenCalledOnce();
+
+    rerender({ enabled: false });
+    await act(async () => resolveInvoke?.(ready(99)));
+
+    expect(result.current).not.toMatchObject({ status: "ready", snapshot: { todayTokens: 99 } });
+  });
+
   it("shares a pending local-day request across StrictMode effect replay", async () => {
     let resolveInvoke: ((value: ReturnType<typeof ready>) => void) | undefined;
     vi.mocked(invoke).mockReturnValue(new Promise((resolve) => { resolveInvoke = resolve; }));
@@ -186,6 +218,52 @@ describe("useTokenHistory", () => {
     });
     await act(async () => resolveSecond?.(ready(20)));
     expect(result.current).toMatchObject({ status: "ready", snapshot: { todayTokens: 20 } });
+  });
+
+  it("cancels a queued refresh before it invokes when history becomes disabled", async () => {
+    let resolveFirst: ((value: ReturnType<typeof ready>) => void) | undefined;
+    vi.mocked(invoke).mockReturnValueOnce(new Promise((resolve) => { resolveFirst = resolve; }));
+    const { rerender } = renderHook(
+      ({ value, enabled }) => useTokenHistory(value, enabled),
+      { initialProps: { value: usage, enabled: true } },
+    );
+    await act(async () => Promise.resolve());
+
+    rerender({ value: { ...usage, observedAt: usage.observedAt + 1 }, enabled: true });
+    expect(invoke).toHaveBeenCalledOnce();
+    rerender({ value: { ...usage, observedAt: usage.observedAt + 1 }, enabled: false });
+    await act(async () => {
+      resolveFirst?.(ready(10));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(invoke).toHaveBeenCalledOnce();
+  });
+
+  it("lets a re-enabled subscriber reclaim a queued refresh", async () => {
+    let resolveFirst: ((value: ReturnType<typeof ready>) => void) | undefined;
+    vi.mocked(invoke)
+      .mockReturnValueOnce(new Promise((resolve) => { resolveFirst = resolve; }))
+      .mockResolvedValueOnce(ready(20));
+    const nextUsage = { ...usage, observedAt: usage.observedAt + 1 };
+    const { result, rerender } = renderHook(
+      ({ value, enabled }) => useTokenHistory(value, enabled),
+      { initialProps: { value: usage, enabled: true } },
+    );
+    await act(async () => Promise.resolve());
+
+    rerender({ value: nextUsage, enabled: true });
+    rerender({ value: nextUsage, enabled: false });
+    rerender({ value: nextUsage, enabled: true });
+    await act(async () => {
+      resolveFirst?.(ready(10));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(invoke).toHaveBeenCalledTimes(2);
+    await waitFor(() => expect(result.current).toMatchObject({ status: "ready", snapshot: { todayTokens: 20 } }));
   });
 
   it("uses discriminated unavailable and fixed error states without exposing invoke details", async () => {
