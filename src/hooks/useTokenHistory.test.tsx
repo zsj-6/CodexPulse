@@ -37,7 +37,7 @@ function ready(todayTokens = 42, refreshing = false) {
 }
 
 describe("useTokenHistory", () => {
-  beforeEach(() => vi.clearAllMocks());
+  beforeEach(() => vi.resetAllMocks());
   afterEach(() => vi.useRealTimers());
 
   it("uses consecutive local calendar midnights rather than a fixed millisecond day", () => {
@@ -59,6 +59,42 @@ describe("useTokenHistory", () => {
     expect(invoke).toHaveBeenCalledWith("get_token_history", {
       todayStartAt: expect.any(Number),
       tomorrowStartAt: expect.any(Number),
+    });
+  });
+
+  it("shares a pending local-day request across StrictMode effect replay", async () => {
+    let resolveInvoke: ((value: ReturnType<typeof ready>) => void) | undefined;
+    vi.mocked(invoke).mockReturnValue(new Promise((resolve) => { resolveInvoke = resolve; }));
+    const { result } = renderHook(() => useTokenHistory(usage), { reactStrictMode: true });
+
+    expect(invoke).toHaveBeenCalledOnce();
+    await act(async () => resolveInvoke?.(ready(11)));
+    await waitFor(() => expect(result.current).toMatchObject({ status: "ready", snapshot: { todayTokens: 11 } }));
+  });
+
+  it("waits for a pending local-day request before issuing the latest day request", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 0, 1, 12));
+    let resolveFirst: ((value: ReturnType<typeof ready>) => void) | undefined;
+    vi.mocked(invoke)
+      .mockReturnValueOnce(new Promise((resolve) => { resolveFirst = resolve; }))
+      .mockResolvedValueOnce(ready(20));
+    renderHook(() => useTokenHistory(usage));
+    await act(async () => Promise.resolve());
+    expect(invoke).toHaveBeenCalledOnce();
+
+    vi.setSystemTime(new Date(2026, 0, 2, 12));
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+    expect(invoke).toHaveBeenCalledOnce();
+    await act(async () => {
+      resolveFirst?.(ready(10));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(invoke).toHaveBeenCalledTimes(2);
+    expect(invoke).toHaveBeenLastCalledWith("get_token_history", {
+      todayStartAt: new Date(2026, 0, 2).getTime() / 1_000,
+      tomorrowStartAt: new Date(2026, 0, 3).getTime() / 1_000,
     });
   });
 
@@ -126,12 +162,30 @@ describe("useTokenHistory", () => {
   });
 
   it("does not allow an old request to replace the result from a newer allowance update", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 0, 1, 12));
     let resolveFirst: ((value: ReturnType<typeof ready>) => void) | undefined;
-    vi.mocked(invoke).mockReturnValueOnce(new Promise((resolve) => { resolveFirst = resolve; })).mockResolvedValueOnce(ready(20));
+    let resolveSecond: ((value: ReturnType<typeof ready>) => void) | undefined;
+    vi.mocked(invoke)
+      .mockReturnValueOnce(new Promise((resolve) => { resolveFirst = resolve; }))
+      .mockReturnValueOnce(new Promise((resolve) => { resolveSecond = resolve; }));
     const { result, rerender } = renderHook(({ value }) => useTokenHistory(value), { initialProps: { value: usage } });
+    await act(async () => Promise.resolve());
+
+    vi.setSystemTime(new Date(2026, 0, 2, 12));
     rerender({ value: { ...usage, windows: [{ ...usage.windows[0], resetsAt: usage.windows[0].resetsAt + 1 }] } });
-    await waitFor(() => expect(result.current).toMatchObject({ status: "ready", snapshot: { todayTokens: 20 } }));
-    await act(async () => resolveFirst?.(ready(10)));
+    expect(invoke).toHaveBeenCalledOnce();
+    await act(async () => {
+      resolveFirst?.(ready(10));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(invoke).toHaveBeenCalledTimes(2);
+    expect(invoke).toHaveBeenLastCalledWith("get_token_history", {
+      todayStartAt: new Date(2026, 0, 2).getTime() / 1_000,
+      tomorrowStartAt: new Date(2026, 0, 3).getTime() / 1_000,
+    });
+    await act(async () => resolveSecond?.(ready(20)));
     expect(result.current).toMatchObject({ status: "ready", snapshot: { todayTokens: 20 } });
   });
 

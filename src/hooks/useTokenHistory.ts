@@ -10,6 +10,23 @@ import type { UsageSnapshot } from "../model/usage";
 const REFRESH_DELAY_MS = 200;
 const HISTORY_ERROR_MESSAGE = "Token 历史记录暂时无法加载，请稍后重试。";
 
+interface LocalDaySample {
+  nowAtSeconds: number;
+  todayStartAt: number;
+  tomorrowStartAt: number;
+  key: string;
+}
+
+interface HistoryFlight {
+  key: string;
+  promise: Promise<unknown>;
+}
+
+interface HistoryRequestCoordinator {
+  inFlight?: HistoryFlight;
+  pending?: HistoryFlight;
+}
+
 export type TokenHistoryState =
   | { status: "loading" }
   | { status: "ready"; snapshot: TokenHistorySnapshot; refreshing: boolean }
@@ -36,16 +53,22 @@ function historyRefreshKey(snapshot: UsageSnapshot | null): string {
   return `${snapshot?.observedAt ?? "none"}:${weeklyReset ?? "none"}`;
 }
 
-function localDayKey(now = new Date()): string {
+function localDaySample(now: Date): LocalDaySample {
   const { todayStartAt, tomorrowStartAt } = localMidnightRange(now);
-  return `${todayStartAt}:${tomorrowStartAt}`;
+  return {
+    nowAtSeconds: Math.floor(now.getTime() / 1_000),
+    todayStartAt,
+    tomorrowStartAt,
+    key: `${todayStartAt}:${tomorrowStartAt}`,
+  };
 }
 
 export function useTokenHistory(usageSnapshot: UsageSnapshot | null): TokenHistoryState {
   const [state, setState] = useState<TokenHistoryState>({ status: "loading" });
   const requestGeneration = useRef(0);
+  const requestCoordinator = useRef<HistoryRequestCoordinator>({});
   const refreshKey = historyRefreshKey(usageSnapshot);
-  const [dayKey, setDayKey] = useState(() => localDayKey());
+  const [dayKey, setDayKey] = useState(() => localDaySample(new Date()).key);
 
   useEffect(() => {
     let active = true;
@@ -60,7 +83,7 @@ export function useTokenHistory(usageSnapshot: UsageSnapshot | null): TokenHisto
 
     const checkLocalDay = () => {
       if (!active) return;
-      const nextKey = localDayKey();
+      const nextKey = localDaySample(new Date()).key;
       setDayKey((current) => current === nextKey ? current : nextKey);
       scheduleNextMidnight();
     };
@@ -79,18 +102,50 @@ export function useTokenHistory(usageSnapshot: UsageSnapshot | null): TokenHisto
     let retryTimer: number | undefined;
     const generation = ++requestGeneration.current;
 
+    const invokeHistory = (sample: LocalDaySample): Promise<unknown> => {
+      const coordinator = requestCoordinator.current;
+      const start = (): HistoryFlight => {
+        const promise = invoke<unknown>("get_token_history", {
+          todayStartAt: sample.todayStartAt,
+          tomorrowStartAt: sample.tomorrowStartAt,
+        });
+        const flight = { key: sample.key, promise };
+        coordinator.inFlight = flight;
+        void promise.then(
+          () => { if (coordinator.inFlight === flight) coordinator.inFlight = undefined; },
+          () => { if (coordinator.inFlight === flight) coordinator.inFlight = undefined; },
+        );
+        return flight;
+      };
+
+      const inFlight = coordinator.inFlight;
+      if (!inFlight) return start().promise;
+      if (inFlight.key === sample.key) {
+        coordinator.pending = undefined;
+        return inFlight.promise;
+      }
+      if (coordinator.pending?.key === sample.key) return coordinator.pending.promise;
+
+      let pending: HistoryFlight | undefined;
+      const promise = inFlight.promise.catch(() => undefined).then(() => {
+        if (coordinator.pending !== pending) throw new Error("superseded token history request");
+        if (coordinator.inFlight === inFlight) coordinator.inFlight = undefined;
+        coordinator.pending = undefined;
+        return start().promise;
+      });
+      pending = { key: sample.key, promise };
+      coordinator.pending = pending;
+      return promise;
+    };
+
     setState((current) => current.status === "ready"
       ? { ...current, refreshing: true }
       : { status: "loading" });
 
     const load = async () => {
       try {
-        const nowAtSeconds = Math.floor(Date.now() / 1_000);
-        const { todayStartAt, tomorrowStartAt } = localMidnightRange();
-        const result = parseTokenHistoryResult(await invoke<unknown>("get_token_history", {
-          todayStartAt,
-          tomorrowStartAt,
-        }), nowAtSeconds);
+        const sample = localDaySample(new Date());
+        const result = parseTokenHistoryResult(await invokeHistory(sample), sample.nowAtSeconds);
         if (!active || requestGeneration.current !== generation) return;
         if (result.status === "ready") {
           setState(result);

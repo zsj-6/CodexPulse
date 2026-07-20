@@ -21,7 +21,7 @@ function snapshot(): TokenHistorySnapshot {
         totalTokens: cycleIndex,
         days: Array.from({ length: HISTORY_DAYS_PER_CYCLE }, (_, dayIndex) => ({
           startAt: startAt + dayIndex * 86_400,
-          tokens: cycleIndex === 0 && dayIndex === 6 ? null : dayIndex,
+          tokens: dayIndex,
         })),
       };
     }),
@@ -40,16 +40,19 @@ describe("token history contract", () => {
   });
 
   it("normalizes missing future token values to null", () => {
-    const value = snapshot();
-    delete (value.cycles[0].days[6] as { tokens?: number | null }).tokens;
+    const nullable = snapshot();
+    nullable.cycles[0].days[6].tokens = null;
+    const missing = snapshot();
+    delete (missing.cycles[0].days[6] as { tokens?: number | null }).tokens;
+    const nowAtSeconds = nullable.cycles[0].days[6].startAt - 1;
 
-    const result = parseTokenHistoryResult(
-      { status: "ready", snapshot: value, refreshing: true },
-      value.cycles[0].days[6].startAt - 1,
-    );
+    const nullResult = parseTokenHistoryResult({ status: "ready", snapshot: nullable, refreshing: true }, nowAtSeconds);
+    const missingResult = parseTokenHistoryResult({ status: "ready", snapshot: missing, refreshing: true }, nowAtSeconds);
 
-    expect(result).toMatchObject({ status: "ready", refreshing: true });
-    if (result.status === "ready") expect(result.snapshot.cycles[0].days[6].tokens).toBeNull();
+    expect(nullResult).toMatchObject({ status: "ready", refreshing: true });
+    expect(missingResult).toMatchObject({ status: "ready", refreshing: true });
+    if (nullResult.status === "ready") expect(nullResult.snapshot.cycles[0].days[6].tokens).toBeNull();
+    if (missingResult.status === "ready") expect(missingResult.snapshot.cycles[0].days[6].tokens).toBeNull();
   });
 
   it("rejects null or missing tokens in a past or current day slot", () => {
