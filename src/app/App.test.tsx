@@ -5,17 +5,18 @@ import { useAppSettings } from "../hooks/useAppSettings";
 import type { UsageSnapshot } from "../model/usage";
 import type { AppSettings } from "../model/settings";
 import { useUsageSnapshot } from "../hooks/useUsageSnapshot";
-import { invoke } from "@tauri-apps/api/core";
+import { useTokenHistory, type TokenHistoryState } from "../hooks/useTokenHistory";
 import App from "./App";
 
 vi.mock("../hooks/useUsageSnapshot", () => ({ useUsageSnapshot: vi.fn() }));
 vi.mock("../hooks/useAppSettings", () => ({ useAppSettings: vi.fn() }));
-vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
+vi.mock("../hooks/useTokenHistory", () => ({ useTokenHistory: vi.fn() }));
 const startDragging = vi.fn();
 vi.mock("@tauri-apps/api/window", () => ({ getCurrentWindow: () => ({ startDragging }) }));
 const eventMocks = vi.hoisted(() => ({ listen: vi.fn() }));
 vi.mock("@tauri-apps/api/event", () => eventMocks);
 const mockUseUsageSnapshot = vi.mocked(useUsageSnapshot);
+const mockUseTokenHistory = vi.mocked(useTokenHistory);
 const mockUseAppSettings = vi.mocked(useAppSettings);
 const updateAppearance = vi.fn();
 const setAutostart = vi.fn();
@@ -40,12 +41,32 @@ const DUAL_WINDOW_SNAPSHOT: UsageSnapshot = {
   stale: false,
 };
 
+const READY_HISTORY: TokenHistoryState = {
+  status: "ready",
+  refreshing: false,
+  snapshot: {
+    todayTokens: 3_400,
+    observedAt: 1_900_000_000,
+    partial: false,
+    cycles: Array.from({ length: 12 }, (_, cycleIndex) => {
+      const endAt = 1_900_100_000 - cycleIndex * 7 * 86_400;
+      const startAt = endAt - 7 * 86_400;
+      return {
+        startAt,
+        endAt,
+        totalTokens: 700,
+        days: Array.from({ length: 7 }, (_, dayIndex) => ({ startAt: startAt + dayIndex * 86_400, tokens: 100 })),
+      };
+    }),
+  },
+};
+
 describe("App", () => {
   beforeEach(() => {
     localStorage.clear();
     startDragging.mockReset();
-    vi.mocked(invoke).mockReset();
     mockUseUsageSnapshot.mockReset();
+    mockUseTokenHistory.mockReset();
     updateAppearance.mockReset();
     setAutostart.mockReset();
     eventMocks.listen.mockReset();
@@ -58,6 +79,7 @@ describe("App", () => {
       return unlistenOpenSettings;
     });
     mockUseAppSettings.mockReturnValue({ settings: SETTINGS, updateAppearance, setAutostart, error: null });
+    mockUseTokenHistory.mockReturnValue(READY_HISTORY);
   });
 
   afterEach(() => {
@@ -154,7 +176,7 @@ describe("App", () => {
       screen.getByLabelText("Accent color"),
       screen.getByText("Accent"),
       screen.getByRole("link"),
-      screen.getByRole("tab"),
+      tab,
       noDragChild,
     ]) {
       fireEvent.pointerDown(target, { button: 0, pointerId: 1 });
@@ -229,11 +251,12 @@ describe("App", () => {
     expect(screen.queryByText("0%")).not.toBeInTheDocument();
   });
 
-  it("does not request token history before a consumer renders it", () => {
+  it("loads token history from the usage snapshot and passes ready today data to the card", () => {
     mockUseUsageSnapshot.mockReturnValue(DUAL_WINDOW_SNAPSHOT);
     render(<App />);
-
-    expect(invoke).not.toHaveBeenCalled();
+    expect(mockUseTokenHistory).toHaveBeenCalledWith(DUAL_WINDOW_SNAPSHOT);
+    fireEvent.click(screen.getByRole("button", { name: "展开额度详情" }));
+    expect(screen.getByText("今日消耗 Token").parentElement).toHaveTextContent("3,400");
   });
 
   it("collapses with Escape", () => {

@@ -2,9 +2,10 @@ import { useCallback, useEffect, useRef, useState, type MouseEvent, type Pointer
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Capsule } from "../components/Capsule";
-import { DetailCard } from "../components/DetailCard";
+import { DetailCard, type DetailView } from "../components/DetailCard";
 import { useAutoCollapse } from "../hooks/useAutoCollapse";
 import { useAppSettings } from "../hooks/useAppSettings";
+import { useTokenHistory } from "../hooks/useTokenHistory";
 import { useUsageSnapshot } from "../hooks/useUsageSnapshot";
 import { resizeCapsuleWindow } from "../hooks/windowSizing";
 import { selectConstrainedWindow } from "../model/usage";
@@ -19,8 +20,10 @@ const WINDOW_DRAG_HOLD_MS = 200;
 
 export default function App() {
   const snapshot = useUsageSnapshot();
+  const history = useTokenHistory(snapshot);
   const { settings, updateAppearance, setAutostart, error } = useAppSettings();
   const [expanded, setExpanded] = useState(false);
+  const [detailView, setDetailView] = useState<DetailView>("overview");
   const [settingsFocusRequest, setSettingsFocusRequest] = useState(0);
   const settingsSection = useRef<HTMLElement>(null);
   const dragHoldTimer = useRef<number | undefined>(undefined);
@@ -101,8 +104,8 @@ export default function App() {
   }, [preferences]);
 
   useEffect(() => {
-    void resizeCapsuleWindow(expanded, preferences.scale);
-  }, [expanded, preferences.scale]);
+    void resizeCapsuleWindow(expanded, preferences.scale, detailView);
+  }, [detailView, expanded, preferences.scale]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -155,6 +158,7 @@ export default function App() {
     <main
       className={`monitor${expanded ? " monitor--expanded" : ""}`}
       data-testid="monitor-surface"
+      data-detail-view={expanded ? detailView : undefined}
       onPointerEnter={autoCollapse.onPointerEnter}
       onPointerLeave={onPointerLeave}
       onFocusCapture={autoCollapse.onFocusCapture}
@@ -168,12 +172,15 @@ export default function App() {
         expanded={expanded}
         onToggle={() => setExpanded((value) => !value)}
       />
-      {expanded && snapshot ? <DetailCard snapshot={snapshot} /> : null}
+      {expanded && snapshot ? (
+        <DetailCard snapshot={snapshot} history={history} onViewChange={setDetailView} />
+      ) : null}
       {expanded ? (
         <section
           ref={settingsSection}
           className="appearance-settings"
           aria-label="Appearance settings"
+          data-no-drag=""
           tabIndex={-1}
         >
           <label>
