@@ -5,10 +5,12 @@ import { useAppSettings } from "../hooks/useAppSettings";
 import type { UsageSnapshot } from "../model/usage";
 import type { AppSettings } from "../model/settings";
 import { useUsageSnapshot } from "../hooks/useUsageSnapshot";
+import { invoke } from "@tauri-apps/api/core";
 import App from "./App";
 
 vi.mock("../hooks/useUsageSnapshot", () => ({ useUsageSnapshot: vi.fn() }));
 vi.mock("../hooks/useAppSettings", () => ({ useAppSettings: vi.fn() }));
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 const startDragging = vi.fn();
 vi.mock("@tauri-apps/api/window", () => ({ getCurrentWindow: () => ({ startDragging }) }));
 const eventMocks = vi.hoisted(() => ({ listen: vi.fn() }));
@@ -42,6 +44,7 @@ describe("App", () => {
   beforeEach(() => {
     localStorage.clear();
     startDragging.mockReset();
+    vi.mocked(invoke).mockReset();
     mockUseUsageSnapshot.mockReset();
     updateAppearance.mockReset();
     setAutostart.mockReset();
@@ -224,6 +227,13 @@ describe("App", () => {
     render(<App />);
     expect(screen.getByText("等待 Codex 用量数据")).toBeInTheDocument();
     expect(screen.queryByText("0%")).not.toBeInTheDocument();
+  });
+
+  it("does not request token history before a consumer renders it", () => {
+    mockUseUsageSnapshot.mockReturnValue(DUAL_WINDOW_SNAPSHOT);
+    render(<App />);
+
+    expect(invoke).not.toHaveBeenCalled();
   });
 
   it("collapses with Escape", () => {

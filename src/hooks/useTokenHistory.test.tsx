@@ -74,6 +74,45 @@ describe("useTokenHistory", () => {
     expect(invoke).toHaveBeenCalledTimes(2);
   });
 
+  it("refreshes once when the local calendar crosses midnight", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 0, 1, 23, 59, 59));
+    vi.mocked(invoke).mockResolvedValue(ready());
+    renderHook(() => useTokenHistory(usage));
+    await act(async () => Promise.resolve());
+    expect(invoke).toHaveBeenCalledTimes(1);
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+    expect(invoke).toHaveBeenCalledTimes(2);
+  });
+
+  it("detects a runtime local day change once without polling the command every minute", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 0, 1, 12));
+    vi.mocked(invoke).mockResolvedValue(ready());
+    renderHook(() => useTokenHistory(usage));
+    await act(async () => Promise.resolve());
+    expect(invoke).toHaveBeenCalledTimes(1);
+
+    vi.setSystemTime(new Date(2026, 0, 2, 12));
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+    expect(invoke).toHaveBeenCalledTimes(2);
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+    expect(invoke).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not refresh after unmount", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 0, 1, 23, 59, 59));
+    vi.mocked(invoke).mockResolvedValue(ready());
+    const { unmount } = renderHook(() => useTokenHistory(usage));
+    await act(async () => Promise.resolve());
+    unmount();
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(61_000); });
+    expect(invoke).toHaveBeenCalledOnce();
+  });
+
   it("retains ready data while an allowance update starts a refresh", async () => {
     let resolveSecond: ((value: ReturnType<typeof ready>) => void) | undefined;
     vi.mocked(invoke).mockResolvedValueOnce(ready(10)).mockReturnValueOnce(new Promise((resolve) => { resolveSecond = resolve; }));

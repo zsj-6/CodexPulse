@@ -43,10 +43,24 @@ describe("token history contract", () => {
     const value = snapshot();
     delete (value.cycles[0].days[6] as { tokens?: number | null }).tokens;
 
-    const result = parseTokenHistoryResult({ status: "ready", snapshot: value, refreshing: true });
+    const result = parseTokenHistoryResult(
+      { status: "ready", snapshot: value, refreshing: true },
+      value.cycles[0].days[6].startAt - 1,
+    );
 
     expect(result).toMatchObject({ status: "ready", refreshing: true });
     if (result.status === "ready") expect(result.snapshot.cycles[0].days[6].tokens).toBeNull();
+  });
+
+  it("rejects null or missing tokens in a past or current day slot", () => {
+    const missing = snapshot();
+    delete (missing.cycles[0].days[0] as { tokens?: number | null }).tokens;
+    const current = snapshot();
+    current.cycles[0].days[0].tokens = null;
+    const nowAtSeconds = current.cycles[0].days[0].startAt;
+
+    expect(() => parseTokenHistoryResult({ status: "ready", snapshot: missing, refreshing: false }, nowAtSeconds)).toThrow();
+    expect(() => parseTokenHistoryResult({ status: "ready", snapshot: current, refreshing: false }, nowAtSeconds)).toThrow();
   });
 
   it("rejects malformed payloads rather than accepting unsafe numeric values", () => {

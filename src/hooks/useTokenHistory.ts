@@ -36,10 +36,43 @@ function historyRefreshKey(snapshot: UsageSnapshot | null): string {
   return `${snapshot?.observedAt ?? "none"}:${weeklyReset ?? "none"}`;
 }
 
+function localDayKey(now = new Date()): string {
+  const { todayStartAt, tomorrowStartAt } = localMidnightRange(now);
+  return `${todayStartAt}:${tomorrowStartAt}`;
+}
+
 export function useTokenHistory(usageSnapshot: UsageSnapshot | null): TokenHistoryState {
   const [state, setState] = useState<TokenHistoryState>({ status: "loading" });
   const requestGeneration = useRef(0);
   const refreshKey = historyRefreshKey(usageSnapshot);
+  const [dayKey, setDayKey] = useState(() => localDayKey());
+
+  useEffect(() => {
+    let active = true;
+    let midnightTimer: number | undefined;
+
+    const scheduleNextMidnight = () => {
+      if (midnightTimer !== undefined) globalThis.clearTimeout(midnightTimer);
+      const now = new Date();
+      const nextMidnight = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1).getTime();
+      midnightTimer = globalThis.setTimeout(checkLocalDay, Math.max(0, nextMidnight - Date.now()));
+    };
+
+    const checkLocalDay = () => {
+      if (!active) return;
+      const nextKey = localDayKey();
+      setDayKey((current) => current === nextKey ? current : nextKey);
+      scheduleNextMidnight();
+    };
+
+    scheduleNextMidnight();
+    const timezoneCheck = globalThis.setInterval(checkLocalDay, 60_000);
+    return () => {
+      active = false;
+      if (midnightTimer !== undefined) globalThis.clearTimeout(midnightTimer);
+      globalThis.clearInterval(timezoneCheck);
+    };
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -52,11 +85,12 @@ export function useTokenHistory(usageSnapshot: UsageSnapshot | null): TokenHisto
 
     const load = async () => {
       try {
+        const nowAtSeconds = Math.floor(Date.now() / 1_000);
         const { todayStartAt, tomorrowStartAt } = localMidnightRange();
         const result = parseTokenHistoryResult(await invoke<unknown>("get_token_history", {
           todayStartAt,
           tomorrowStartAt,
-        }));
+        }), nowAtSeconds);
         if (!active || requestGeneration.current !== generation) return;
         if (result.status === "ready") {
           setState(result);
@@ -78,7 +112,7 @@ export function useTokenHistory(usageSnapshot: UsageSnapshot | null): TokenHisto
       active = false;
       if (retryTimer !== undefined) globalThis.clearTimeout(retryTimer);
     };
-  }, [refreshKey]);
+  }, [dayKey, refreshKey]);
 
   return state;
 }
