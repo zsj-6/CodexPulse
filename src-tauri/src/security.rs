@@ -77,6 +77,26 @@ impl TrustedSessionsRoot {
         self.open_relative_jsonl(relative)
     }
 
+    pub(crate) fn contains_jsonl_event_path(&self, event_path: &Path) -> bool {
+        if event_path.extension() != Some(OsStr::new("jsonl")) {
+            return false;
+        }
+        let Ok(relative) = event_path
+            .strip_prefix(&self.watch_path)
+            .or_else(|_| event_path.strip_prefix(&self.requested_path))
+        else {
+            return false;
+        };
+        let mut saw_component = false;
+        for component in relative.components() {
+            if !matches!(component, Component::Normal(_)) {
+                return false;
+            }
+            saw_component = true;
+        }
+        saw_component
+    }
+
     pub(crate) fn open_relative_jsonl(&self, relative: &Path) -> Option<std::fs::File> {
         if relative.extension() != Some(OsStr::new("jsonl")) {
             return None;

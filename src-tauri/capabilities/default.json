@@ -7,6 +7,7 @@
     "core:default",
     "core:window:allow-set-size",
     "core:window:allow-start-dragging",
+    "allow-get-token-history",
     "store:allow-load",
     "store:allow-get",
     "store:allow-set",

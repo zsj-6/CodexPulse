@@ -9,6 +9,8 @@ use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use tauri::{AppHandle, Emitter};
 use tokio::sync::{mpsc, RwLock};
 
+use crate::history_state::TokenHistoryState;
+
 use super::{
     discovery::{newest_snapshot_from_open_file, DEFAULT_DISCOVERY_LIMIT},
     model::UsageSnapshot,
@@ -19,6 +21,21 @@ pub const SNAPSHOT_EVENT: &str = "usage://snapshot";
 pub const DEBOUNCE_DELAY: Duration = Duration::from_millis(150);
 pub const MAX_REFRESH_LATENCY: Duration = Duration::from_secs(1);
 const EVENT_SIGNAL_CAPACITY: usize = 1;
+
+pub trait HistoryInvalidator: Clone + Send + Sync + 'static {
+    fn install_root(&self, root: Arc<TrustedSessionsRoot>);
+    fn invalidate(&self);
+}
+
+impl HistoryInvalidator for TokenHistoryState {
+    fn install_root(&self, root: Arc<TrustedSessionsRoot>) {
+        self.install_root(root);
+    }
+
+    fn invalidate(&self) {
+        self.invalidate();
+    }
+}
 
 #[derive(Clone, Default)]
 pub struct UsageState(pub Arc<RwLock<Option<UsageSnapshot>>>);
@@ -105,16 +122,22 @@ async fn seed_initial_state(
     }
 }
 
-pub fn start_watcher(
+pub fn start_watcher<I: HistoryInvalidator>(
     app: AppHandle,
     root: PathBuf,
     state: UsageState,
+    history_invalidator: I,
 ) -> Result<Option<UsageWatcher>, UsageWatcherError> {
     let watchers = Arc::new(Mutex::new(Vec::new()));
     let recovery_watchers = Arc::clone(&watchers);
     let recovery_task = Some(tauri::async_runtime::spawn(async move {
         let watcher = recover_watcher(root, Duration::from_secs(5), move |trusted_root| {
-            install_active_watcher(app.clone(), trusted_root, state.clone())
+            install_active_watcher(
+                app.clone(),
+                trusted_root,
+                state.clone(),
+                history_invalidator.clone(),
+            )
         })
         .await;
         recovery_watchers
@@ -148,11 +171,14 @@ where
     }
 }
 
-async fn install_active_watcher(
+async fn install_active_watcher<I: HistoryInvalidator>(
     app: AppHandle,
     trusted_root: TrustedSessionsRoot,
     state: UsageState,
+    history_invalidator: I,
 ) -> Result<RecommendedWatcher, UsageWatcherError> {
+    let trusted_root = Arc::new(trusted_root);
+    history_invalidator.install_root(trusted_root.clone());
     let pending_paths = Arc::new(Mutex::new(HashSet::new()));
     let callback_paths = Arc::clone(&pending_paths);
     let (sender, receiver) = mpsc::channel(EVENT_SIGNAL_CAPACITY);
@@ -178,6 +204,7 @@ async fn install_active_watcher(
         app,
         trusted_root,
         state,
+        history_invalidator,
         pending_paths,
         receiver,
     ));
@@ -219,8 +246,9 @@ fn snapshot_from_changed_file(root: &TrustedSessionsRoot, path: &Path) -> Option
 
 async fn watch_events(
     app: AppHandle,
-    root: TrustedSessionsRoot,
+    root: Arc<TrustedSessionsRoot>,
     state: UsageState,
+    history_invalidator: impl HistoryInvalidator,
     pending_paths: Arc<Mutex<HashSet<PathBuf>>>,
     mut receiver: mpsc::Receiver<()>,
 ) {
@@ -253,6 +281,7 @@ async fn watch_events(
                 .into_iter()
                 .collect::<Vec<_>>()
         };
+        invalidate_history_for_paths(&root, &paths, &history_invalidator);
         if let Ok(Some(snapshot)) = refresh_paths(&state, &root, &paths).await {
             let _ = app.emit(SNAPSHOT_EVENT, snapshot);
         }
@@ -267,6 +296,19 @@ pub fn debounce_deadline(
     last_event: tokio::time::Instant,
 ) -> tokio::time::Instant {
     (last_event + DEBOUNCE_DELAY).min(first_event + MAX_REFRESH_LATENCY)
+}
+
+pub fn invalidate_history_for_paths(
+    root: &TrustedSessionsRoot,
+    paths: &[PathBuf],
+    invalidator: &impl HistoryInvalidator,
+) {
+    if paths
+        .iter()
+        .any(|path| root.contains_jsonl_event_path(path))
+    {
+        invalidator.invalidate();
+    }
 }
 
 #[cfg(test)]
@@ -284,8 +326,8 @@ mod tests {
     use tokio::time::Instant;
 
     use super::{
-        debounce_deadline, initial_snapshot, refresh_paths, TrustedSessionsRoot, UsageState,
-        DEBOUNCE_DELAY, MAX_REFRESH_LATENCY,
+        debounce_deadline, initial_snapshot, invalidate_history_for_paths, refresh_paths,
+        HistoryInvalidator, TrustedSessionsRoot, UsageState, DEBOUNCE_DELAY, MAX_REFRESH_LATENCY,
     };
     use crate::usage::model::{TokenUsage, UsageSnapshot};
 
@@ -576,5 +618,45 @@ mod tests {
             output.status.success(),
             "watcher junction fixture setup failed"
         );
+    }
+
+    #[derive(Clone)]
+    struct CountingInvalidator(Arc<AtomicUsize>);
+
+    impl HistoryInvalidator for CountingInvalidator {
+        fn install_root(&self, _root: Arc<TrustedSessionsRoot>) {}
+
+        fn invalidate(&self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn history_invalidation_accepts_only_sessions_jsonl_paths_and_coalesces_a_batch() {
+        let temp = tempfile::tempdir().unwrap();
+        let sessions = temp.path().join("sessions");
+        fs::create_dir_all(sessions.join("nested")).unwrap();
+        let trusted = TrustedSessionsRoot::open(&sessions).unwrap().unwrap();
+        let count = Arc::new(AtomicUsize::new(0));
+        let invalidator = CountingInvalidator(count.clone());
+
+        invalidate_history_for_paths(
+            &trusted,
+            &[
+                sessions.join("first.jsonl"),
+                sessions.join("nested/second.jsonl"),
+                sessions.join("note.txt"),
+                temp.path().join("outside.jsonl"),
+            ],
+            &invalidator,
+        );
+
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        invalidate_history_for_paths(
+            &trusted,
+            &[sessions.join("note.txt"), temp.path().join("outside.jsonl")],
+            &invalidator,
+        );
+        assert_eq!(count.load(Ordering::SeqCst), 1);
     }
 }
