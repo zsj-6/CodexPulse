@@ -121,10 +121,20 @@ export default function App() {
       setMeasuredContentHeight((current) => current === logicalHeight ? current : logicalHeight);
     };
     measure();
-    if (!("ResizeObserver" in globalThis)) return;
-    const observer = new ResizeObserver(measure);
-    observer.observe(surface);
-    return () => observer.disconnect();
+    if ("ResizeObserver" in globalThis) {
+      const observer = new ResizeObserver(measure);
+      observer.observe(surface);
+      return () => observer.disconnect();
+    }
+    if ("MutationObserver" in globalThis) {
+      const observer = new MutationObserver(measure);
+      observer.observe(surface, {
+        childList: true,
+        subtree: true,
+        characterData: true,
+      });
+      return () => observer.disconnect();
+    }
   }, [detailView, expanded, preferences.scale]);
 
   useEffect(() => {

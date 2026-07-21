@@ -13,6 +13,14 @@ const usage: UsageSnapshot = {
   stale: false,
 };
 
+const allowanceBoundaryUsage: UsageSnapshot = {
+  ...usage,
+  windows: [{
+    ...usage.windows[0],
+    resetsAt: new Date(2026, 0, 5, 18).getTime() / 1_000,
+  }],
+};
+
 function ready(todayTokens = 42, refreshing = false) {
   const endAt = 1_800_000_000;
   return {
@@ -152,6 +160,65 @@ describe("useTokenHistory", () => {
 
     await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
     expect(invoke).toHaveBeenCalledTimes(2);
+  });
+
+  it("refreshes exactly when the active allowance day crosses 18:00", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 0, 1, 17, 59, 59));
+    vi.mocked(invoke).mockResolvedValue(ready());
+    renderHook(() => useTokenHistory(allowanceBoundaryUsage));
+    await act(async () => Promise.resolve());
+    expect(invoke).toHaveBeenCalledOnce();
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(999); });
+    expect(invoke).toHaveBeenCalledOnce();
+    await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+    expect(invoke).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps one non-overlapping allowance timer through StrictMode replay", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 0, 1, 17, 59, 59));
+    vi.mocked(invoke).mockResolvedValue(ready());
+    renderHook(() => useTokenHistory(allowanceBoundaryUsage), { reactStrictMode: true });
+    await act(async () => Promise.resolve());
+
+    expect(vi.getTimerCount()).toBe(3);
+    expect(invoke).toHaveBeenCalledOnce();
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+    expect(invoke).toHaveBeenCalledTimes(2);
+    expect(vi.getTimerCount()).toBe(3);
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+    expect(invoke).toHaveBeenCalledTimes(2);
+  });
+
+  it("cancels the allowance boundary timer when the expanded history collapses", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 0, 1, 17, 59, 59));
+    vi.mocked(invoke).mockResolvedValue(ready());
+    const { rerender } = renderHook(
+      ({ enabled }) => useTokenHistory(allowanceBoundaryUsage, enabled),
+      { initialProps: { enabled: true } },
+    );
+    await act(async () => Promise.resolve());
+    expect(invoke).toHaveBeenCalledOnce();
+
+    rerender({ enabled: false });
+    expect(vi.getTimerCount()).toBe(0);
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+    expect(invoke).toHaveBeenCalledOnce();
+  });
+
+  it("does not schedule an allowance refresh without a weekly window", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 0, 1, 17, 59, 59));
+    vi.mocked(invoke).mockResolvedValue({ status: "unavailable", reason: "weeklyAllowanceUnavailable" });
+    renderHook(() => useTokenHistory({ ...usage, windows: [] }));
+    await act(async () => Promise.resolve());
+
+    expect(vi.getTimerCount()).toBe(2);
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+    expect(invoke).toHaveBeenCalledOnce();
   });
 
   it("detects a runtime local day change once without polling the command every minute", async () => {

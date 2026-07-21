@@ -54,18 +54,21 @@ pub enum TokenHistoryError {
 /// Aggregates cumulative token counters without crossing session stream boundaries.
 ///
 /// `today_start_at` and `tomorrow_start_at` are frontend-computed local calendar
-/// midnights. Cycles are returned newest-first, with index `0` as the active cycle.
+/// midnights. `now_at` is the trusted native wall-clock time used only to mask
+/// future allowance days. Cycles are returned newest-first, with index `0` as
+/// the active cycle.
 pub fn aggregate_token_history(
     sessions: &[Vec<TokenObservation>],
     today_start_at: i64,
     tomorrow_start_at: i64,
     weekly_resets_at: i64,
+    now_at: i64,
 ) -> Result<TokenHistorySnapshot, TokenHistoryError> {
     if tomorrow_start_at <= today_start_at {
         return Err(TokenHistoryError::InvalidTimeRange);
     }
 
-    let mut cycles = build_cycles(tomorrow_start_at, weekly_resets_at)?;
+    let mut cycles = build_cycles(weekly_resets_at, now_at)?;
     let mut today_tokens = 0;
     let mut observed_at: Option<i64> = None;
 
@@ -103,10 +106,7 @@ pub fn aggregate_token_history(
     })
 }
 
-fn build_cycles(
-    tomorrow_start_at: i64,
-    weekly_resets_at: i64,
-) -> Result<Vec<TokenCycle>, TokenHistoryError> {
+fn build_cycles(weekly_resets_at: i64, now_at: i64) -> Result<Vec<TokenCycle>, TokenHistoryError> {
     let mut cycles = Vec::with_capacity(HISTORY_CYCLE_COUNT);
 
     for cycle_index in 0..HISTORY_CYCLE_COUNT {
@@ -118,7 +118,7 @@ fn build_cycles(
         for day_index in 0..DAYS_PER_CYCLE {
             let day_offset = checked_time_mul(day_index as i64, DAY_SECONDS)?;
             let day_start_at = checked_time_add(start_at, day_offset)?;
-            let is_future_active_day = cycle_index == 0 && day_start_at >= tomorrow_start_at;
+            let is_future_active_day = cycle_index == 0 && day_start_at > now_at;
 
             days.push(DailyTokenTotal {
                 start_at: day_start_at,
@@ -227,6 +227,7 @@ mod tests {
             10 * DAY,
             11 * DAY,
             14 * DAY,
+            11 * DAY - 1,
         )
         .unwrap();
 
@@ -241,6 +242,7 @@ mod tests {
             10 * DAY,
             11 * DAY,
             14 * DAY,
+            11 * DAY - 1,
         )
         .unwrap();
 
@@ -255,6 +257,7 @@ mod tests {
             10 * DAY,
             11 * DAY,
             14 * DAY,
+            11 * DAY - 1,
         )
         .unwrap();
 
@@ -269,6 +272,7 @@ mod tests {
             10 * DAY,
             11 * DAY,
             14 * DAY,
+            11 * DAY - 1,
         )
         .unwrap();
 
@@ -279,7 +283,8 @@ mod tests {
 
     #[test]
     fn returns_current_cycle_and_eleven_preceding_exact_weekly_cycles() {
-        let history = aggregate_token_history(&[], 10 * DAY, 11 * DAY, 14 * DAY).unwrap();
+        let history =
+            aggregate_token_history(&[], 10 * DAY, 11 * DAY, 14 * DAY, 11 * DAY - 1).unwrap();
 
         assert_eq!(history.cycles.len(), 12);
         assert_eq!(history.cycles[0].start_at, 7 * DAY);
@@ -293,11 +298,27 @@ mod tests {
 
     #[test]
     fn represents_future_days_in_the_active_cycle_as_unknown() {
-        let history = aggregate_token_history(&[], 10 * DAY, 11 * DAY, 14 * DAY).unwrap();
+        let history =
+            aggregate_token_history(&[], 10 * DAY, 11 * DAY, 14 * DAY, 11 * DAY - 1).unwrap();
 
         assert_eq!(history.cycles[0].days[3].tokens, Some(0));
         assert_eq!(history.cycles[0].days[4].tokens, None);
         assert_eq!(history.cycles[0].days[6].tokens, None);
+    }
+
+    #[test]
+    fn masks_allowance_days_after_native_now_at_instead_of_local_midnight() {
+        let reset_at = 14 * DAY + 18 * 60 * 60;
+        let noon = 10 * DAY + 12 * 60 * 60;
+        let boundary = 10 * DAY + 18 * 60 * 60;
+
+        let before = aggregate_token_history(&[], 10 * DAY, 11 * DAY, reset_at, noon).unwrap();
+        let at_boundary =
+            aggregate_token_history(&[], 10 * DAY, 11 * DAY, reset_at, boundary).unwrap();
+
+        assert_eq!(before.cycles[0].days[3].start_at, boundary);
+        assert_eq!(before.cycles[0].days[3].tokens, None);
+        assert_eq!(at_boundary.cycles[0].days[3].tokens, Some(0));
     }
 
     #[test]
@@ -311,10 +332,15 @@ mod tests {
                 sessions(&[&[(10 * DAY, u64::MAX)], &[(10 * DAY + 1, u64::MAX)]]),
             ),
         ] {
-            let error =
-                aggregate_token_history(&rows, today_start_at, tomorrow_start_at, weekly_resets_at)
-                    .unwrap_err()
-                    .to_string();
+            let error = aggregate_token_history(
+                &rows,
+                today_start_at,
+                tomorrow_start_at,
+                weekly_resets_at,
+                tomorrow_start_at - 1,
+            )
+            .unwrap_err()
+            .to_string();
             assert_eq!(error, "token history arithmetic overflow");
         }
     }
@@ -327,6 +353,7 @@ mod tests {
             today_start_at,
             today_start_at + 23 * 60 * 60,
             104 * DAY,
+            today_start_at + 23 * 60 * 60 - 1,
         )
         .unwrap();
 
@@ -345,6 +372,7 @@ mod tests {
             today_start_at,
             today_start_at + 25 * 60 * 60,
             104 * DAY,
+            today_start_at + 25 * 60 * 60 - 1,
         )
         .unwrap();
 
@@ -353,7 +381,7 @@ mod tests {
 
     #[test]
     fn rejects_non_increasing_local_day_boundaries() {
-        let error = aggregate_token_history(&[], 10 * DAY, 10 * DAY, 14 * DAY)
+        let error = aggregate_token_history(&[], 10 * DAY, 10 * DAY, 14 * DAY, 10 * DAY)
             .unwrap_err()
             .to_string();
 
@@ -363,7 +391,8 @@ mod tests {
     #[test]
     fn reports_the_latest_observation_even_when_all_timestamps_are_negative() {
         let history =
-            aggregate_token_history(&sessions(&[&[(-100, 10), (-50, 20)]]), -DAY, 0, 0).unwrap();
+            aggregate_token_history(&sessions(&[&[(-100, 10), (-50, 20)]]), -DAY, 0, 0, -1)
+                .unwrap();
 
         assert_eq!(history.observed_at, -50);
     }
@@ -375,6 +404,7 @@ mod tests {
             15 * DAY,
             16 * DAY,
             14 * DAY,
+            16 * DAY - 1,
         )
         .unwrap();
 
@@ -388,6 +418,7 @@ mod tests {
             10 * DAY,
             11 * DAY,
             14 * DAY,
+            11 * DAY - 1,
         )
         .unwrap();
 
@@ -402,6 +433,7 @@ mod tests {
             10 * DAY,
             11 * DAY,
             14 * DAY,
+            11 * DAY - 1,
         )
         .unwrap();
         let json = serde_json::to_value(history).unwrap();

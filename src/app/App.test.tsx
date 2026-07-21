@@ -27,6 +27,9 @@ let emitOpenSettings: (() => void) | undefined;
 let emitResize: (() => void) | undefined;
 const observeResize = vi.fn();
 const disconnectResize = vi.fn();
+let emitMutation: (() => void) | undefined;
+const observeMutation = vi.fn();
+const disconnectMutation = vi.fn();
 
 class MockResizeObserver {
   constructor(callback: ResizeObserverCallback) {
@@ -35,6 +38,15 @@ class MockResizeObserver {
   observe = observeResize;
   disconnect = disconnectResize;
   unobserve = vi.fn();
+}
+
+class MockMutationObserver {
+  constructor(callback: MutationCallback) {
+    emitMutation = () => callback([], this as unknown as MutationObserver);
+  }
+  observe = observeMutation;
+  disconnect = disconnectMutation;
+  takeRecords = vi.fn(() => []);
 }
 
 const SETTINGS: AppSettings = {
@@ -84,7 +96,11 @@ describe("App", () => {
     observeResize.mockReset();
     disconnectResize.mockReset();
     emitResize = undefined;
+    observeMutation.mockReset();
+    disconnectMutation.mockReset();
+    emitMutation = undefined;
     Object.defineProperty(globalThis, "ResizeObserver", { configurable: true, value: MockResizeObserver });
+    Object.defineProperty(globalThis, "MutationObserver", { configurable: true, value: MockMutationObserver });
     mockUseUsageSnapshot.mockReset();
     mockUseTokenHistory.mockReset();
     updateAppearance.mockReset();
@@ -106,6 +122,7 @@ describe("App", () => {
     cleanup();
     vi.useRealTimers();
     Reflect.deleteProperty(globalThis, "ResizeObserver");
+    Reflect.deleteProperty(globalThis, "MutationObserver");
   });
 
   it("shows the constrained window in the capsule and all windows when expanded", async () => {
@@ -321,6 +338,28 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("tab", { name: "本周趋势" }));
     act(() => emitResize?.());
     expect(sizingMocks.resize).toHaveBeenLastCalledWith(true, 1, "trend", 300);
+  });
+
+  it("remeasures async content mutations when ResizeObserver is unavailable", () => {
+    Reflect.deleteProperty(globalThis, "ResizeObserver");
+    mockUseUsageSnapshot.mockReturnValue(DUAL_WINDOW_SNAPSHOT);
+    let measuredPixels = 300;
+    render(<App />);
+    const surface = screen.getByTestId("monitor-surface");
+    Object.defineProperty(surface, "scrollHeight", { configurable: true, get: () => measuredPixels });
+
+    fireEvent.click(screen.getByRole("button", { name: "展开额度详情" }));
+    expect(observeMutation).toHaveBeenCalledWith(surface, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+    });
+    measuredPixels = 410;
+    act(() => emitMutation?.());
+    expect(sizingMocks.resize).toHaveBeenLastCalledWith(true, 1, "overview", 410);
+
+    fireEvent.click(screen.getByRole("button", { name: "收起额度详情" }));
+    expect(disconnectMutation).toHaveBeenCalledOnce();
   });
 
   it("converts measured CSS pixels back to logical height before scaled resizing", () => {

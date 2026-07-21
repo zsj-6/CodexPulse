@@ -13,6 +13,7 @@ use crate::{
 };
 
 const DAY_SECONDS: i64 = 24 * 60 * 60;
+const CYCLE_SECONDS: i64 = 7 * DAY_SECONDS;
 const HISTORY_DAYS: i64 = 12 * 7;
 pub const INVALID_TIME_RANGE_ERROR: &str = "invalid token history time range";
 const LOAD_ERROR: &str = "failed to load local token history";
@@ -63,6 +64,7 @@ struct RequestKey {
     today_start_at: i64,
     tomorrow_start_at: i64,
     weekly_resets_at: i64,
+    allowance_day_boundary_at: i64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -220,9 +222,16 @@ impl TokenHistoryState {
         today_start_at: i64,
         tomorrow_start_at: i64,
         weekly_resets_at: i64,
+        now_at: i64,
     ) -> Result<TokenHistoryResult, String> {
-        self.get_with_cache_hook(today_start_at, tomorrow_start_at, weekly_resets_at, || {})
-            .await
+        self.get_with_cache_hook(
+            today_start_at,
+            tomorrow_start_at,
+            weekly_resets_at,
+            now_at,
+            || {},
+        )
+        .await
     }
 
     async fn get_with_cache_hook<F>(
@@ -230,6 +239,7 @@ impl TokenHistoryState {
         today_start_at: i64,
         tomorrow_start_at: i64,
         weekly_resets_at: i64,
+        now_at: i64,
         cache_hit_hook: F,
     ) -> Result<TokenHistoryResult, String>
     where
@@ -239,10 +249,12 @@ impl TokenHistoryState {
             return Err(INVALID_TIME_RANGE_ERROR.to_owned());
         }
 
+        let allowance_day_boundary_at = allowance_day_boundary(weekly_resets_at, now_at)?;
         let request = RequestKey {
             today_start_at,
             tomorrow_start_at,
             weekly_resets_at,
+            allowance_day_boundary_at,
         };
         let return_previous = self
             .inner
@@ -298,10 +310,17 @@ impl TokenHistoryState {
                             if let Some(previous) =
                                 inner.cached.as_ref().map(|cached| cached.snapshot.clone())
                             {
-                                HistoryAction::Return(TokenHistoryResult::Ready {
-                                    snapshot: previous,
-                                    refreshing: true,
-                                })
+                                if snapshot_is_valid_at_boundary(
+                                    &previous,
+                                    request.allowance_day_boundary_at,
+                                ) {
+                                    HistoryAction::Return(TokenHistoryResult::Ready {
+                                        snapshot: previous,
+                                        refreshing: true,
+                                    })
+                                } else {
+                                    HistoryAction::Wait(flight)
+                                }
                             } else {
                                 HistoryAction::Wait(flight)
                             }
@@ -315,10 +334,17 @@ impl TokenHistoryState {
                             if let Some(previous) =
                                 inner.cached.as_ref().map(|cached| cached.snapshot.clone())
                             {
-                                HistoryAction::LaunchAndReturn {
-                                    root,
-                                    flight,
-                                    previous,
+                                if snapshot_is_valid_at_boundary(
+                                    &previous,
+                                    request.allowance_day_boundary_at,
+                                ) {
+                                    HistoryAction::LaunchAndReturn {
+                                        root,
+                                        flight,
+                                        previous,
+                                    }
+                                } else {
+                                    HistoryAction::LaunchAndWait { root, flight }
                                 }
                             } else {
                                 HistoryAction::LaunchAndWait { root, flight }
@@ -413,6 +439,7 @@ impl TokenHistoryState {
                     key.request.today_start_at,
                     key.request.tomorrow_start_at,
                     key.request.weekly_resets_at,
+                    key.request.allowance_day_boundary_at,
                 )
                 .map_err(|error| error.to_string())?;
                 snapshot.partial = load.partial;
@@ -471,6 +498,34 @@ impl TokenHistoryState {
             }
         });
     }
+}
+
+fn allowance_day_boundary(weekly_resets_at: i64, now_at: i64) -> Result<i64, String> {
+    let cycle_start = weekly_resets_at
+        .checked_sub(CYCLE_SECONDS)
+        .ok_or_else(|| "token history arithmetic overflow".to_owned())?;
+    let elapsed = now_at
+        .checked_sub(cycle_start)
+        .ok_or_else(|| "token history arithmetic overflow".to_owned())?;
+    let day_offset = elapsed
+        .div_euclid(DAY_SECONDS)
+        .checked_mul(DAY_SECONDS)
+        .ok_or_else(|| "token history arithmetic overflow".to_owned())?;
+    cycle_start
+        .checked_add(day_offset)
+        .ok_or_else(|| "token history arithmetic overflow".to_owned())
+}
+
+fn snapshot_is_valid_at_boundary(
+    snapshot: &TokenHistorySnapshot,
+    allowance_day_boundary_at: i64,
+) -> bool {
+    snapshot.cycles.first().is_some_and(|cycle| {
+        cycle
+            .days
+            .iter()
+            .all(|day| day.start_at > allowance_day_boundary_at || day.tokens.is_some())
+    })
 }
 
 #[cfg(test)]
@@ -595,6 +650,7 @@ mod tests {
             TODAY,
             TOMORROW,
             RESET,
+            TOMORROW - 1,
         )
         .unwrap()
     }
@@ -617,7 +673,12 @@ mod tests {
         let state = state(scanner.clone());
 
         assert_eq!(
-            ready(state.get(TODAY, TOMORROW, RESET).await.unwrap()),
+            ready(
+                state
+                    .get(TODAY, TOMORROW, RESET, TOMORROW - 1)
+                    .await
+                    .unwrap()
+            ),
             (12, false)
         );
         assert_eq!(scanner.calls.load(Ordering::SeqCst), 1);
@@ -628,12 +689,119 @@ mod tests {
         let scanner = Arc::new(ScriptedScanner::new(Duration::ZERO, [Ok(load(12))]));
         let state = state(scanner.clone());
 
-        state.get(TODAY, TOMORROW, RESET).await.unwrap();
+        state
+            .get(TODAY, TOMORROW, RESET, TOMORROW - 1)
+            .await
+            .unwrap();
         assert_eq!(
-            ready(state.get(TODAY, TOMORROW, RESET).await.unwrap()),
+            ready(
+                state
+                    .get(TODAY, TOMORROW, RESET, TOMORROW - 1)
+                    .await
+                    .unwrap()
+            ),
             (12, false)
         );
         assert_eq!(scanner.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn native_times_in_the_same_allowance_day_reuse_the_cached_scan() {
+        let reset_at = RESET + 18 * 60 * 60;
+        let scanner = Arc::new(ScriptedScanner::new(Duration::ZERO, [Ok(load(12))]));
+        let state = state(scanner.clone());
+
+        state
+            .get(TODAY, TOMORROW, reset_at, TODAY + 12 * 60 * 60)
+            .await
+            .unwrap();
+        state
+            .get(TODAY, TOMORROW, reset_at, TODAY + 17 * 60 * 60 + 59 * 60)
+            .await
+            .unwrap();
+
+        assert_eq!(scanner.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn crossing_an_allowance_day_boundary_rescans_and_updates_the_mask() {
+        let reset_at = RESET + 18 * 60 * 60;
+        let boundary = TODAY + 18 * 60 * 60;
+        let scanner = Arc::new(ScriptedScanner::new(
+            Duration::ZERO,
+            [Ok(load(12)), Ok(load(20))],
+        ));
+        let state = state(scanner.clone());
+
+        let before = state
+            .get(TODAY, TOMORROW, reset_at, boundary - 1)
+            .await
+            .unwrap();
+        let at_boundary = state
+            .get(TODAY, TOMORROW, reset_at, boundary)
+            .await
+            .unwrap();
+
+        let TokenHistoryResult::Ready {
+            snapshot: before, ..
+        } = before
+        else {
+            panic!("history unexpectedly unavailable before boundary")
+        };
+        let TokenHistoryResult::Ready {
+            snapshot: at_boundary,
+            refreshing,
+        } = at_boundary
+        else {
+            panic!("history unexpectedly unavailable at boundary")
+        };
+        assert!(!refreshing);
+        assert_eq!(before.cycles[0].days[2].start_at, boundary);
+        assert_eq!(before.cycles[0].days[2].tokens, None);
+        assert_eq!(at_boundary.cycles[0].days[2].tokens, Some(0));
+        assert_eq!(scanner.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn allowance_boundary_waits_instead_of_returning_an_invalid_stale_mask() {
+        let reset_at = RESET + 18 * 60 * 60;
+        let boundary = TODAY + 18 * 60 * 60;
+        let (state, mut entered, permits) = controlled_state([Ok(load(12)), Ok(load(20))]);
+
+        let before_state = state.clone();
+        let before = tokio::spawn(async move {
+            before_state
+                .get(TODAY, TOMORROW, reset_at, boundary - 1)
+                .await
+        });
+        assert_eq!(entered.recv().await, Some(1));
+        permits.send(()).unwrap();
+        assert_eq!(ready(before.await.unwrap().unwrap()), (12, false));
+
+        let boundary_state = state.clone();
+        let mut boundary_request = tokio::spawn(async move {
+            boundary_state
+                .get(TODAY, TOMORROW, reset_at, boundary)
+                .await
+        });
+        assert_eq!(entered.recv().await, Some(2));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), &mut boundary_request)
+                .await
+                .is_err()
+        );
+
+        permits.send(()).unwrap();
+        let TokenHistoryResult::Ready {
+            snapshot,
+            refreshing,
+        } = boundary_request.await.unwrap().unwrap()
+        else {
+            panic!("history unexpectedly unavailable at boundary")
+        };
+        assert!(!refreshing);
+        assert_eq!(snapshot.cycles[0].days[2].start_at, boundary);
+        assert_eq!(snapshot.cycles[0].days[2].tokens, Some(0));
     }
 
     #[tokio::test]
@@ -645,8 +813,8 @@ mod tests {
         let state = state(scanner.clone());
 
         let (left, right) = tokio::join!(
-            state.get(TODAY, TOMORROW, RESET),
-            state.get(TODAY, TOMORROW, RESET)
+            state.get(TODAY, TOMORROW, RESET, TOMORROW - 1),
+            state.get(TODAY, TOMORROW, RESET, TOMORROW - 1)
         );
 
         assert_eq!(ready(left.unwrap()), (12, false));
@@ -661,16 +829,29 @@ mod tests {
             [Ok(load(12)), Ok(load(20))],
         ));
         let state = state(scanner.clone());
-        state.get(TODAY, TOMORROW, RESET).await.unwrap();
+        state
+            .get(TODAY, TOMORROW, RESET, TOMORROW - 1)
+            .await
+            .unwrap();
         state.invalidate();
 
         assert_eq!(
-            ready(state.get(TODAY, TOMORROW, RESET).await.unwrap()),
+            ready(
+                state
+                    .get(TODAY, TOMORROW, RESET, TOMORROW - 1)
+                    .await
+                    .unwrap()
+            ),
             (12, true)
         );
         tokio::time::sleep(Duration::from_millis(75)).await;
         assert_eq!(
-            ready(state.get(TODAY, TOMORROW, RESET).await.unwrap()),
+            ready(
+                state
+                    .get(TODAY, TOMORROW, RESET, TOMORROW - 1)
+                    .await
+                    .unwrap()
+            ),
             (20, false)
         );
         assert_eq!(scanner.calls.load(Ordering::SeqCst), 2);
@@ -687,16 +868,29 @@ mod tests {
             ],
         ));
         let state = state(scanner.clone());
-        state.get(TODAY, TOMORROW, RESET).await.unwrap();
+        state
+            .get(TODAY, TOMORROW, RESET, TOMORROW - 1)
+            .await
+            .unwrap();
         state.invalidate();
 
         assert_eq!(
-            ready(state.get(TODAY, TOMORROW, RESET).await.unwrap()),
+            ready(
+                state
+                    .get(TODAY, TOMORROW, RESET, TOMORROW - 1)
+                    .await
+                    .unwrap()
+            ),
             (12, true)
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(
-            ready(state.get(TODAY, TOMORROW, RESET).await.unwrap()),
+            ready(
+                state
+                    .get(TODAY, TOMORROW, RESET, TOMORROW - 1)
+                    .await
+                    .unwrap()
+            ),
             (12, true)
         );
     }
@@ -709,6 +903,7 @@ mod tests {
                 today_start_at: TODAY,
                 tomorrow_start_at: TOMORROW,
                 weekly_resets_at: RESET,
+                allowance_day_boundary_at: TODAY,
             },
         };
         let flight = Arc::new(RefreshFlight::new(key));
@@ -731,7 +926,10 @@ mod tests {
     async fn invalidation_between_cache_check_and_return_never_reports_fresh() {
         let (state, mut entered, permits) = controlled_state([Ok(load(12)), Ok(load(20))]);
         let first_state = state.clone();
-        let first = tokio::spawn(async move { first_state.get(TODAY, TOMORROW, RESET).await });
+        let first =
+            tokio::spawn(
+                async move { first_state.get(TODAY, TOMORROW, RESET, TOMORROW - 1).await },
+            );
         assert_eq!(entered.recv().await, Some(1));
         permits.send(()).unwrap();
         assert_eq!(ready(first.await.unwrap().unwrap()), (12, false));
@@ -741,7 +939,7 @@ mod tests {
         let hook_flag = hook_ran.clone();
         let runtime = tokio::runtime::Handle::current();
         let result = state
-            .get_with_cache_hook(TODAY, TOMORROW, RESET, move || {
+            .get_with_cache_hook(TODAY, TOMORROW, RESET, TOMORROW - 1, move || {
                 if hook_flag.swap(true, Ordering::SeqCst) {
                     return;
                 }
@@ -764,7 +962,11 @@ mod tests {
     async fn invalidation_during_a_flight_automatically_runs_the_latest_generation() {
         let (state, mut entered, permits) = controlled_state([Ok(load(12)), Ok(load(20))]);
         let request_state = state.clone();
-        let request = tokio::spawn(async move { request_state.get(TODAY, TOMORROW, RESET).await });
+        let request = tokio::spawn(async move {
+            request_state
+                .get(TODAY, TOMORROW, RESET, TOMORROW - 1)
+                .await
+        });
         assert_eq!(entered.recv().await, Some(1));
 
         state.invalidate();
@@ -780,13 +982,16 @@ mod tests {
     async fn concurrent_different_keys_compute_and_cache_the_latest_key() {
         let (state, mut entered, permits) = controlled_state([Ok(load(12)), Ok(load(20))]);
         let first_state = state.clone();
-        let first = tokio::spawn(async move { first_state.get(TODAY, TOMORROW, RESET).await });
+        let first =
+            tokio::spawn(
+                async move { first_state.get(TODAY, TOMORROW, RESET, TOMORROW - 1).await },
+            );
         assert_eq!(entered.recv().await, Some(1));
 
         let second_state = state.clone();
         let second = tokio::spawn(async move {
             second_state
-                .get(TOMORROW, TOMORROW + DAY, RESET + DAY)
+                .get(TOMORROW, TOMORROW + DAY, RESET + DAY, TOMORROW + DAY - 1)
                 .await
         });
         tokio::task::yield_now().await;
@@ -809,7 +1014,7 @@ mod tests {
         assert_eq!(
             ready(
                 state
-                    .get(TOMORROW, TOMORROW + DAY, RESET + DAY)
+                    .get(TOMORROW, TOMORROW + DAY, RESET + DAY, TOMORROW + DAY - 1)
                     .await
                     .unwrap()
             ),
@@ -821,7 +1026,10 @@ mod tests {
     async fn replacing_the_trusted_root_invalidates_and_refreshes_cached_history() {
         let (state, mut entered, permits) = controlled_state([Ok(load(12)), Ok(load(20))]);
         let first_state = state.clone();
-        let first = tokio::spawn(async move { first_state.get(TODAY, TOMORROW, RESET).await });
+        let first =
+            tokio::spawn(
+                async move { first_state.get(TODAY, TOMORROW, RESET, TOMORROW - 1).await },
+            );
         assert_eq!(entered.recv().await, Some(1));
         permits.send(()).unwrap();
         assert_eq!(ready(first.await.unwrap().unwrap()), (12, false));
@@ -840,13 +1048,21 @@ mod tests {
             Some(2)
         );
         assert_eq!(
-            ready(state.get(TODAY, TOMORROW, RESET).await.unwrap()),
+            ready(
+                state
+                    .get(TODAY, TOMORROW, RESET, TOMORROW - 1)
+                    .await
+                    .unwrap()
+            ),
             (12, true)
         );
         permits.send(()).unwrap();
         let refreshed = tokio::time::timeout(Duration::from_millis(100), async {
             loop {
-                let result = state.get(TODAY, TOMORROW, RESET).await.unwrap();
+                let result = state
+                    .get(TODAY, TOMORROW, RESET, TOMORROW - 1)
+                    .await
+                    .unwrap();
                 if ready(result) == (20, false) {
                     break;
                 }
@@ -862,13 +1078,17 @@ mod tests {
         let (state, mut entered, permits) =
             controlled_state([Err(HistorySourceError::Access), Ok(load(20))]);
         let first_state = state.clone();
-        let first = tokio::spawn(async move { first_state.get(TODAY, TOMORROW, RESET).await });
+        let first =
+            tokio::spawn(
+                async move { first_state.get(TODAY, TOMORROW, RESET, TOMORROW - 1).await },
+            );
         assert_eq!(entered.recv().await, Some(1));
 
         let second_request = RequestKey {
             today_start_at: TOMORROW,
             tomorrow_start_at: TOMORROW + DAY,
             weekly_resets_at: RESET + DAY,
+            allowance_day_boundary_at: TOMORROW,
         };
         let second_state = state.clone();
         let second = tokio::spawn(async move {
@@ -877,6 +1097,7 @@ mod tests {
                     second_request.today_start_at,
                     second_request.tomorrow_start_at,
                     second_request.weekly_resets_at,
+                    TOMORROW + DAY - 1,
                 )
                 .await
         });
@@ -909,11 +1130,54 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn allowance_boundary_waiter_gets_the_latest_successor_flight() {
+        let reset_at = RESET + 18 * 60 * 60;
+        let boundary = TODAY + 18 * 60 * 60;
+        let (state, mut entered, permits) = controlled_state([Ok(load(12)), Ok(load(20))]);
+        let first_state = state.clone();
+        let first = tokio::spawn(async move {
+            first_state
+                .get(TODAY, TOMORROW, reset_at, boundary - 1)
+                .await
+        });
+        assert_eq!(entered.recv().await, Some(1));
+
+        let second_state = state.clone();
+        let second =
+            tokio::spawn(
+                async move { second_state.get(TODAY, TOMORROW, reset_at, boundary).await },
+            );
+        tokio::task::yield_now().await;
+        permits.send(()).unwrap();
+        assert_eq!(entered.recv().await, Some(2));
+        permits.send(()).unwrap();
+
+        let TokenHistoryResult::Ready {
+            snapshot: before, ..
+        } = first.await.unwrap().unwrap()
+        else {
+            panic!("history unexpectedly unavailable before boundary")
+        };
+        let TokenHistoryResult::Ready {
+            snapshot: after, ..
+        } = second.await.unwrap().unwrap()
+        else {
+            panic!("history unexpectedly unavailable after boundary")
+        };
+        assert_eq!(before.cycles[0].days[2].tokens, None);
+        assert_eq!(after.cycles[0].days[2].tokens, Some(0));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn latest_generation_waiter_ignores_stale_flight_error_and_gets_successor() {
         let (state, mut entered, permits) =
             controlled_state([Err(HistorySourceError::Access), Ok(load(20))]);
         let request_state = state.clone();
-        let request = tokio::spawn(async move { request_state.get(TODAY, TOMORROW, RESET).await });
+        let request = tokio::spawn(async move {
+            request_state
+                .get(TODAY, TOMORROW, RESET, TOMORROW - 1)
+                .await
+        });
         assert_eq!(entered.recv().await, Some(1));
 
         state.invalidate();

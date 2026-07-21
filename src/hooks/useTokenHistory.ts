@@ -8,6 +8,8 @@ import {
 import type { UsageSnapshot } from "../model/usage";
 
 const REFRESH_DELAY_MS = 200;
+const DAY_SECONDS = 86_400;
+const WEEK_SECONDS = 7 * DAY_SECONDS;
 const HISTORY_ERROR_MESSAGE = "Token 历史记录暂时无法加载，请稍后重试。";
 
 interface LocalDaySample {
@@ -47,11 +49,30 @@ export function localMidnightRange(now = new Date()): {
   };
 }
 
-function historyRefreshKey(snapshot: UsageSnapshot | null): string {
-  const weeklyReset = snapshot?.windows
+function latestWeeklyReset(snapshot: UsageSnapshot | null): number | null {
+  return snapshot?.windows
     .filter((window) => window.windowMinutes === 10_080)
-    .reduce<number | null>((latest, window) => Math.max(latest ?? window.resetsAt, window.resetsAt), null);
-  return `${snapshot?.observedAt ?? "none"}:${weeklyReset ?? "none"}`;
+    .reduce<number | null>((latest, window) => Math.max(latest ?? window.resetsAt, window.resetsAt), null)
+    ?? null;
+}
+
+function allowanceDaySample(weeklyResetAt: number, nowAtSeconds: number): {
+  key: string;
+  nextBoundaryAt: number;
+} {
+  const cycleStartAt = weeklyResetAt - WEEK_SECONDS;
+  const ordinal = Math.floor((nowAtSeconds - cycleStartAt) / DAY_SECONDS);
+  return {
+    key: `${weeklyResetAt}:${ordinal}`,
+    nextBoundaryAt: cycleStartAt + (ordinal + 1) * DAY_SECONDS,
+  };
+}
+
+function historyRefreshKey(
+  snapshot: UsageSnapshot | null,
+  allowanceDayKey: string,
+): string {
+  return `${snapshot?.observedAt ?? "none"}:${latestWeeklyReset(snapshot) ?? "none"}:${allowanceDayKey}`;
 }
 
 function localDaySample(now: Date): LocalDaySample {
@@ -68,7 +89,12 @@ export function useTokenHistory(usageSnapshot: UsageSnapshot | null, enabled = t
   const [state, setState] = useState<TokenHistoryState>({ status: "loading" });
   const requestGeneration = useRef(0);
   const requestCoordinator = useRef<HistoryRequestCoordinator>({});
-  const refreshKey = historyRefreshKey(usageSnapshot);
+  const weeklyResetAt = latestWeeklyReset(usageSnapshot);
+  const [, setAllowanceBoundaryVersion] = useState(0);
+  const allowanceDayKey = weeklyResetAt === null
+    ? "none"
+    : allowanceDaySample(weeklyResetAt, Math.floor(Date.now() / 1_000)).key;
+  const refreshKey = historyRefreshKey(usageSnapshot, allowanceDayKey);
   const [dayKey, setDayKey] = useState(() => localDaySample(new Date()).key);
 
   useEffect(() => {
@@ -98,6 +124,31 @@ export function useTokenHistory(usageSnapshot: UsageSnapshot | null, enabled = t
       globalThis.clearInterval(timezoneCheck);
     };
   }, [enabled]);
+
+  useEffect(() => {
+    if (!enabled || weeklyResetAt === null) return;
+    let active = true;
+    let allowanceTimer: number | undefined;
+
+    const scheduleNextAllowanceDay = () => {
+      const nowAtMilliseconds = Date.now();
+      const { nextBoundaryAt } = allowanceDaySample(
+        weeklyResetAt,
+        Math.floor(nowAtMilliseconds / 1_000),
+      );
+      allowanceTimer = globalThis.setTimeout(() => {
+        if (!active) return;
+        setAllowanceBoundaryVersion((version) => version + 1);
+        scheduleNextAllowanceDay();
+      }, Math.max(0, nextBoundaryAt * 1_000 - nowAtMilliseconds));
+    };
+
+    scheduleNextAllowanceDay();
+    return () => {
+      active = false;
+      if (allowanceTimer !== undefined) globalThis.clearTimeout(allowanceTimer);
+    };
+  }, [enabled, weeklyResetAt]);
 
   useEffect(() => {
     let active = true;
