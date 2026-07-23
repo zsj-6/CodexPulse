@@ -6,29 +6,29 @@ use thiserror::Error;
 
 use crate::settings::{AppSettings, SettingsState};
 
-pub trait AutostartPort: Send + Sync {
-    fn is_enabled(&self) -> Result<bool, ()>;
-    fn enable(&self) -> Result<(), ()>;
-    fn disable(&self) -> Result<(), ()>;
-}
-
-impl<R: Runtime> AutostartPort for AppHandle<R> {
-    fn is_enabled(&self) -> Result<bool, ()> {
-        self.autolaunch().is_enabled().map_err(|_| ())
-    }
-
-    fn enable(&self) -> Result<(), ()> {
-        self.autolaunch().enable().map_err(|_| ())
-    }
-
-    fn disable(&self) -> Result<(), ()> {
-        self.autolaunch().disable().map_err(|_| ())
-    }
-}
-
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
 #[error("autostart operation failed")]
 pub struct AutostartError;
+
+pub trait AutostartPort: Send + Sync {
+    fn is_enabled(&self) -> Result<bool, AutostartError>;
+    fn enable(&self) -> Result<(), AutostartError>;
+    fn disable(&self) -> Result<(), AutostartError>;
+}
+
+impl<R: Runtime> AutostartPort for AppHandle<R> {
+    fn is_enabled(&self) -> Result<bool, AutostartError> {
+        self.autolaunch().is_enabled().map_err(|_| AutostartError)
+    }
+
+    fn enable(&self) -> Result<(), AutostartError> {
+        self.autolaunch().enable().map_err(|_| AutostartError)
+    }
+
+    fn disable(&self) -> Result<(), AutostartError> {
+        self.autolaunch().disable().map_err(|_| AutostartError)
+    }
+}
 
 pub const AUTOSTART_STARTUP_UNAVAILABLE: &str = "autostart startup state unavailable";
 
@@ -57,13 +57,13 @@ where
     Fut: Future<Output = Result<(), ()>>,
 {
     let _publication = state.lock_publication().await;
-    let actual = port.is_enabled().map_err(|_| AutostartError)?;
+    let actual = port.is_enabled()?;
     let changed_system = actual != enabled;
     if changed_system {
         if enabled {
-            port.enable().map_err(|_| AutostartError)?;
+            port.enable()?;
         } else {
-            port.disable().map_err(|_| AutostartError)?;
+            port.disable()?;
         }
     }
     let current = state.get().await;
@@ -86,7 +86,7 @@ where
                 };
                 if rollback.is_err() {
                     eprintln!("autostart rollback failed");
-                    let system_truth = port.is_enabled().map_err(|_| AutostartError)?;
+                    let system_truth = port.is_enabled()?;
                     let authoritative = state
                         .apply_authoritative_autostart(system_truth)
                         .await
@@ -120,7 +120,7 @@ pub async fn reconcile_autostart(
     state: &SettingsState,
 ) -> Result<AppSettings, AutostartError> {
     let _publication = state.lock_publication().await;
-    let actual = port.is_enabled().map_err(|_| AutostartError)?;
+    let actual = port.is_enabled()?;
     let current = state.get().await;
     if current.desktop.autostart == actual {
         return Ok(current);
@@ -196,27 +196,27 @@ mod tests {
     }
 
     impl AutostartPort for FakeAutostart {
-        fn is_enabled(&self) -> Result<bool, ()> {
+        fn is_enabled(&self) -> Result<bool, AutostartError> {
             self.calls.lock().unwrap().push("is_enabled");
             if self.fail_query {
-                return Err(());
+                return Err(AutostartError);
             }
             Ok(*self.enabled.lock().unwrap())
         }
 
-        fn enable(&self) -> Result<(), ()> {
+        fn enable(&self) -> Result<(), AutostartError> {
             self.calls.lock().unwrap().push("enable");
             if self.fail_enable {
-                return Err(());
+                return Err(AutostartError);
             }
             *self.enabled.lock().unwrap() = true;
             Ok(())
         }
 
-        fn disable(&self) -> Result<(), ()> {
+        fn disable(&self) -> Result<(), AutostartError> {
             self.calls.lock().unwrap().push("disable");
             if self.fail_disable {
-                return Err(());
+                return Err(AutostartError);
             }
             *self.enabled.lock().unwrap() = false;
             Ok(())

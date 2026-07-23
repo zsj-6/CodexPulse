@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import type { UsageWindow } from "../model/usage";
-import { formatResetCountdown, formatWindowDuration } from "../model/usage";
+import { formatCompactWindowDuration, formatResetCountdown } from "../model/usage";
 
 interface CapsuleProps {
   window?: UsageWindow;
@@ -30,7 +30,7 @@ export function Capsule({ window, expanded, onToggle }: CapsuleProps) {
       {window && remaining !== undefined ? (
         <span className="capsule__window" data-testid="capsule-window">
           <span className="capsule__duration">
-            {formatWindowDuration(window.windowMinutes)}
+            {formatCompactWindowDuration(window.windowMinutes)}
           </span>
           <strong>{Math.round(remaining)}%</strong>
           <span className="capsule__countdown" data-testid="reset-countdown">
