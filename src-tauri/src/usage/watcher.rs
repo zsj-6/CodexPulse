@@ -1,81 +1,39 @@
 use std::{
     collections::HashSet,
-    fs,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
 
-use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
-use cap_std::{ambient_authority, fs::OpenOptions};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use tauri::{AppHandle, Emitter};
 use tokio::sync::{mpsc, RwLock};
 
+use crate::history_state::TokenHistoryState;
+
 use super::{
-    discovery::{newest_snapshot_from_open_file, recent_jsonl_files, DEFAULT_DISCOVERY_LIMIT},
+    discovery::{newest_snapshot_from_open_file, DEFAULT_DISCOVERY_LIMIT},
     model::UsageSnapshot,
 };
+pub use crate::security::TrustedSessionsRoot;
 
 pub const SNAPSHOT_EVENT: &str = "usage://snapshot";
 pub const DEBOUNCE_DELAY: Duration = Duration::from_millis(150);
 pub const MAX_REFRESH_LATENCY: Duration = Duration::from_secs(1);
 const EVENT_SIGNAL_CAPACITY: usize = 1;
 
-pub struct TrustedSessionsRoot {
-    requested_path: PathBuf,
-    watch_path: PathBuf,
-    directory: cap_std::fs::Dir,
+pub trait HistoryInvalidator: Clone + Send + Sync + 'static {
+    fn install_root(&self, root: Arc<TrustedSessionsRoot>);
+    fn invalidate(&self);
 }
 
-impl TrustedSessionsRoot {
-    pub fn open(root: &Path) -> Result<Option<Self>, UsageWatcherError> {
-        if !sessions_root_exists(root)? {
-            return Ok(None);
-        }
-        let watch_path = root.canonicalize().map_err(|_| UsageWatcherError::Access)?;
-        let directory = cap_std::fs::Dir::open_ambient_dir(&watch_path, ambient_authority())
-            .map_err(|_| UsageWatcherError::Access)?;
-        Ok(Some(Self {
-            requested_path: root.to_owned(),
-            watch_path,
-            directory,
-        }))
+impl HistoryInvalidator for TokenHistoryState {
+    fn install_root(&self, root: Arc<TrustedSessionsRoot>) {
+        self.install_root(root);
     }
 
-    fn open_jsonl(&self, event_path: &Path) -> Option<std::fs::File> {
-        if event_path
-            .extension()
-            .and_then(|extension| extension.to_str())
-            != Some("jsonl")
-        {
-            return None;
-        }
-        let relative = event_path
-            .strip_prefix(&self.watch_path)
-            .or_else(|_| event_path.strip_prefix(&self.requested_path))
-            .ok()?;
-        let mut components = relative.components().peekable();
-        let mut directory = self.directory.try_clone().ok()?;
-
-        while let Some(component) = components.next() {
-            let Component::Normal(name) = component else {
-                return None;
-            };
-            if components.peek().is_some() {
-                directory = directory.open_dir_nofollow(name).ok()?;
-                continue;
-            }
-
-            let mut options = OpenOptions::new();
-            options.read(true).follow(FollowSymlinks::No);
-            let file = directory.open_with(name, &options).ok()?;
-            if !file.metadata().ok()?.is_file() {
-                return None;
-            }
-            return Some(file.into_std());
-        }
-        None
+    fn invalidate(&self) {
+        self.invalidate();
     }
 }
 
@@ -126,7 +84,9 @@ impl Drop for UsageWatcher {
 }
 
 pub fn initial_snapshot(root: &Path) -> Result<Option<UsageSnapshot>, UsageWatcherError> {
-    let Some(trusted_root) = TrustedSessionsRoot::open(root)? else {
+    let Some(trusted_root) =
+        TrustedSessionsRoot::open(root).map_err(|_| UsageWatcherError::Access)?
+    else {
         return Ok(None);
     };
 
@@ -136,11 +96,15 @@ pub fn initial_snapshot(root: &Path) -> Result<Option<UsageSnapshot>, UsageWatch
 fn initial_snapshot_from_trusted(
     root: &TrustedSessionsRoot,
 ) -> Result<Option<UsageSnapshot>, UsageWatcherError> {
-    let files = recent_jsonl_files(&root.watch_path, DEFAULT_DISCOVERY_LIMIT)
+    let files = root
+        .recent_jsonl_descendants(DEFAULT_DISCOVERY_LIMIT)
         .map_err(|_| UsageWatcherError::Access)?;
     Ok(files
         .iter()
-        .filter_map(|path| snapshot_from_changed_file(root, path))
+        .filter_map(|path| {
+            root.open_relative_jsonl(path)
+                .and_then(|file| newest_snapshot_from_open_file(file).ok().flatten())
+        })
         .max_by_key(|snapshot| snapshot.observed_at))
 }
 
@@ -158,16 +122,22 @@ async fn seed_initial_state(
     }
 }
 
-pub fn start_watcher(
+pub fn start_watcher<I: HistoryInvalidator>(
     app: AppHandle,
     root: PathBuf,
     state: UsageState,
+    history_invalidator: I,
 ) -> Result<Option<UsageWatcher>, UsageWatcherError> {
     let watchers = Arc::new(Mutex::new(Vec::new()));
     let recovery_watchers = Arc::clone(&watchers);
     let recovery_task = Some(tauri::async_runtime::spawn(async move {
         let watcher = recover_watcher(root, Duration::from_secs(5), move |trusted_root| {
-            install_active_watcher(app.clone(), trusted_root, state.clone())
+            install_active_watcher(
+                app.clone(),
+                trusted_root,
+                state.clone(),
+                history_invalidator.clone(),
+            )
         })
         .await;
         recovery_watchers
@@ -201,29 +171,40 @@ where
     }
 }
 
-async fn install_active_watcher(
+async fn install_active_watcher<I: HistoryInvalidator>(
     app: AppHandle,
     trusted_root: TrustedSessionsRoot,
     state: UsageState,
+    history_invalidator: I,
 ) -> Result<RecommendedWatcher, UsageWatcherError> {
     let pending_paths = Arc::new(Mutex::new(HashSet::new()));
     let callback_paths = Arc::clone(&pending_paths);
     let (sender, receiver) = mpsc::channel(EVENT_SIGNAL_CAPACITY);
-    let mut watcher = notify::recommended_watcher(move |result: notify::Result<Event>| {
-        if let Ok(event) = result {
-            callback_paths
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .extend(event.paths);
-            let _ = sender.try_send(());
-        }
-    })
-    .map_err(|_| UsageWatcherError::Watch)?;
-    watcher
-        .watch(&trusted_root.watch_path, RecursiveMode::Recursive)
-        .map_err(|_| UsageWatcherError::Watch)?;
+    let seed_state = state.clone();
+    let ((watcher, initial_snapshot), trusted_root) = prepare_and_publish_root(
+        trusted_root,
+        history_invalidator.clone(),
+        move |root| async move {
+            let mut watcher = notify::recommended_watcher(move |result: notify::Result<Event>| {
+                if let Ok(event) = result {
+                    callback_paths
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .extend(event.paths);
+                    let _ = sender.try_send(());
+                }
+            })
+            .map_err(|_| UsageWatcherError::Watch)?;
+            watcher
+                .watch(&root.watch_path, RecursiveMode::Recursive)
+                .map_err(|_| UsageWatcherError::Watch)?;
+            let initial_snapshot = seed_initial_state(&root, &seed_state).await?;
+            Ok((watcher, initial_snapshot))
+        },
+    )
+    .await?;
 
-    if let Some(snapshot) = seed_initial_state(&trusted_root, &state).await? {
+    if let Some(snapshot) = initial_snapshot {
         let _ = app.emit(SNAPSHOT_EVENT, snapshot);
     }
 
@@ -231,21 +212,27 @@ async fn install_active_watcher(
         app,
         trusted_root,
         state,
+        history_invalidator,
         pending_paths,
         receiver,
     ));
     Ok(watcher)
 }
 
-fn sessions_root_exists(root: &Path) -> Result<bool, UsageWatcherError> {
-    match fs::symlink_metadata(root) {
-        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
-            Err(UsageWatcherError::Access)
-        }
-        Ok(_) => Ok(true),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(_) => Err(UsageWatcherError::Access),
-    }
+async fn prepare_and_publish_root<T, I, Prepare, PrepareFuture>(
+    trusted_root: TrustedSessionsRoot,
+    history_invalidator: I,
+    prepare: Prepare,
+) -> Result<(T, Arc<TrustedSessionsRoot>), UsageWatcherError>
+where
+    I: HistoryInvalidator,
+    Prepare: FnOnce(Arc<TrustedSessionsRoot>) -> PrepareFuture,
+    PrepareFuture: std::future::Future<Output = Result<T, UsageWatcherError>>,
+{
+    let trusted_root = Arc::new(trusted_root);
+    let prepared = prepare(trusted_root.clone()).await?;
+    history_invalidator.install_root(trusted_root.clone());
+    Ok((prepared, trusted_root))
 }
 
 pub async fn refresh_paths(
@@ -283,8 +270,9 @@ fn snapshot_from_changed_file(root: &TrustedSessionsRoot, path: &Path) -> Option
 
 async fn watch_events(
     app: AppHandle,
-    root: TrustedSessionsRoot,
+    root: Arc<TrustedSessionsRoot>,
     state: UsageState,
+    history_invalidator: impl HistoryInvalidator,
     pending_paths: Arc<Mutex<HashSet<PathBuf>>>,
     mut receiver: mpsc::Receiver<()>,
 ) {
@@ -317,6 +305,7 @@ async fn watch_events(
                 .into_iter()
                 .collect::<Vec<_>>()
         };
+        invalidate_history_for_paths(&root, &paths, &history_invalidator);
         if let Ok(Some(snapshot)) = refresh_paths(&state, &root, &paths).await {
             let _ = app.emit(SNAPSHOT_EVENT, snapshot);
         }
@@ -333,10 +322,23 @@ pub fn debounce_deadline(
     (last_event + DEBOUNCE_DELAY).min(first_event + MAX_REFRESH_LATENCY)
 }
 
+pub fn invalidate_history_for_paths(
+    root: &TrustedSessionsRoot,
+    paths: &[PathBuf],
+    invalidator: &impl HistoryInvalidator,
+) {
+    if paths
+        .iter()
+        .any(|path| root.contains_jsonl_event_path(path))
+    {
+        invalidator.invalidate();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
-        fs,
+        fs::{self, File},
         path::Path,
         sync::{
             atomic::{AtomicUsize, Ordering},
@@ -348,8 +350,9 @@ mod tests {
     use tokio::time::Instant;
 
     use super::{
-        debounce_deadline, initial_snapshot, refresh_paths, TrustedSessionsRoot, UsageState,
-        DEBOUNCE_DELAY, MAX_REFRESH_LATENCY,
+        debounce_deadline, initial_snapshot, invalidate_history_for_paths,
+        prepare_and_publish_root, refresh_paths, HistoryInvalidator, TrustedSessionsRoot,
+        UsageState, DEBOUNCE_DELAY, MAX_REFRESH_LATENCY,
     };
     use crate::usage::model::{TokenUsage, UsageSnapshot};
 
@@ -380,7 +383,7 @@ mod tests {
         let state = UsageState::default();
         state.replace(snapshot_at(10)).await;
 
-        let refreshed = refresh_paths(&state, &trusted, &[session.clone()])
+        let refreshed = refresh_paths(&state, &trusted, std::slice::from_ref(&session))
             .await
             .unwrap();
         assert_eq!(refreshed.unwrap().observed_at, 1_784_419_220);
@@ -471,7 +474,7 @@ mod tests {
         assert_eq!(DEBOUNCE_DELAY, Duration::from_millis(150));
     }
 
-    #[cfg(any(unix, windows))]
+    #[cfg(unix)]
     #[tokio::test]
     async fn refresh_rejects_a_file_reached_through_a_symlinked_directory() {
         let temp = tempfile::tempdir().unwrap();
@@ -482,13 +485,7 @@ mod tests {
         write_snapshot(&session, "2026-07-19T00:03:00Z", 180);
         fs::create_dir_all(&sessions).unwrap();
 
-        if let Err(error) = symlink_dir(&outside, &linked) {
-            #[cfg(windows)]
-            if error.kind() == std::io::ErrorKind::PermissionDenied {
-                return;
-            }
-            panic!("failed to create directory symlink: {error}");
-        }
+        symlink_dir(&outside, &linked).expect("watcher symlink fixture setup failed");
 
         let trusted = TrustedSessionsRoot::open(&sessions).unwrap().unwrap();
         let state = UsageState::default();
@@ -499,6 +496,31 @@ mod tests {
                 .is_none()
         );
         assert!(state.current().await.is_none());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn refresh_rejects_a_file_reached_through_a_junction() {
+        let temp = tempfile::tempdir().unwrap();
+        let sessions = temp.path().join("sessions");
+        let outside = temp.path().join("outside");
+        let linked = sessions.join("linked");
+        let session = outside.join("session.jsonl");
+        write_snapshot(&session, "2026-07-19T00:03:00Z", 180);
+        fs::create_dir_all(&sessions).unwrap();
+        create_junction(&outside, &linked);
+
+        let trusted = TrustedSessionsRoot::open(&sessions).unwrap().unwrap();
+        let state = UsageState::default();
+        assert!(
+            refresh_paths(&state, &trusted, &[linked.join("session.jsonl")])
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(state.current().await.is_none());
+
+        fs::remove_dir(&linked).unwrap();
     }
 
     #[test]
@@ -521,6 +543,35 @@ mod tests {
         let seeded = super::seed_initial_state(&trusted, &state).await.unwrap();
         assert_eq!(seeded.unwrap().observed_at, 1_784_419_500);
         assert_eq!(state.current().await.unwrap().observed_at, 1_784_419_500);
+    }
+
+    #[test]
+    fn initial_snapshot_preserves_newest_modified_file_limit_with_capability_discovery() {
+        let temp = tempfile::tempdir().unwrap();
+        let sessions = temp.path().join("sessions");
+        let now = std::time::SystemTime::now();
+        for index in 0..super::DEFAULT_DISCOVERY_LIMIT {
+            let path = sessions.join(format!("old-{index:02}.jsonl"));
+            write_snapshot(&path, "2026-07-19T00:00:00Z", 10);
+            File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(now - Duration::from_secs(60))
+                .unwrap();
+        }
+        let newest = sessions.join("zz-newest.jsonl");
+        write_snapshot(&newest, "2026-07-19T00:10:00Z", 999);
+        File::options()
+            .write(true)
+            .open(newest)
+            .unwrap()
+            .set_modified(now)
+            .unwrap();
+
+        let snapshot = initial_snapshot(&sessions).unwrap().unwrap();
+
+        assert_eq!(snapshot.tokens.total_tokens, 999);
     }
 
     #[tokio::test]
@@ -581,13 +632,116 @@ mod tests {
     }
 
     #[cfg(windows)]
-    fn symlink_dir(original: &Path, link: &Path) -> std::io::Result<()> {
-        std::os::windows::fs::symlink_dir(original, link).map_err(|error| {
-            if error.raw_os_error() == Some(1314) {
-                std::io::Error::new(std::io::ErrorKind::PermissionDenied, error)
-            } else {
-                error
+    fn create_junction(target: &Path, link: &Path) {
+        let output = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .expect("watcher junction fixture setup failed");
+        assert!(
+            output.status.success(),
+            "watcher junction fixture setup failed"
+        );
+    }
+
+    #[derive(Clone)]
+    struct CountingInvalidator(Arc<AtomicUsize>);
+
+    impl HistoryInvalidator for CountingInvalidator {
+        fn install_root(&self, _root: Arc<TrustedSessionsRoot>) {}
+
+        fn invalidate(&self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn history_invalidation_accepts_only_sessions_jsonl_paths_and_coalesces_a_batch() {
+        let temp = tempfile::tempdir().unwrap();
+        let sessions = temp.path().join("sessions");
+        fs::create_dir_all(sessions.join("nested")).unwrap();
+        let trusted = TrustedSessionsRoot::open(&sessions).unwrap().unwrap();
+        let count = Arc::new(AtomicUsize::new(0));
+        let invalidator = CountingInvalidator(count.clone());
+
+        invalidate_history_for_paths(
+            &trusted,
+            &[
+                sessions.join("first.jsonl"),
+                sessions.join("nested/second.jsonl"),
+                sessions.join("note.txt"),
+                temp.path().join("outside.jsonl"),
+            ],
+            &invalidator,
+        );
+
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        invalidate_history_for_paths(
+            &trusted,
+            &[sessions.join("note.txt"), temp.path().join("outside.jsonl")],
+            &invalidator,
+        );
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
+    #[derive(Clone, Default)]
+    struct PublishingInvalidator(Arc<AtomicUsize>);
+
+    impl HistoryInvalidator for PublishingInvalidator {
+        fn install_root(&self, _root: Arc<TrustedSessionsRoot>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn invalidate(&self) {}
+    }
+
+    #[tokio::test]
+    async fn recovery_publishes_a_root_only_after_watcher_registration_succeeds() {
+        let temp = tempfile::tempdir().unwrap();
+        let sessions = temp.path().join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let publications = PublishingInvalidator::default();
+        let recovery_attempts = attempts.clone();
+        let recovery_publications = publications.clone();
+
+        let installed = super::recover_watcher(sessions, Duration::from_millis(1), move |root| {
+            let attempts = recovery_attempts.clone();
+            let publications = recovery_publications.clone();
+            async move {
+                prepare_and_publish_root(root, publications, |_root| async move {
+                    if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                        Err(super::UsageWatcherError::Watch)
+                    } else {
+                        Ok("registered-watcher")
+                    }
+                })
+                .await
+                .map(|(watcher, _root)| watcher)
             }
         })
+        .await;
+
+        assert_eq!(installed, "registered-watcher");
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(publications.0.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn failed_setup_after_registration_never_publishes_the_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let sessions = temp.path().join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        let trusted = TrustedSessionsRoot::open(&sessions).unwrap().unwrap();
+        let publications = PublishingInvalidator::default();
+
+        let result = prepare_and_publish_root(trusted, publications.clone(), |_root| async {
+            Err::<(), _>(super::UsageWatcherError::Access)
+        })
+        .await;
+
+        assert!(matches!(result, Err(super::UsageWatcherError::Access)));
+        assert_eq!(publications.0.load(Ordering::SeqCst), 0);
     }
 }

@@ -34,7 +34,7 @@ export function formatResetCountdown(resetsAt: number, nowSeconds: number): stri
   const hours = Math.floor((remaining % 86_400) / 3_600);
   const minutes = Math.floor((remaining % 3_600) / 60);
   const seconds = remaining % 60;
-  if (days > 0) return `${days}d ${hours}h`;
+  if (days > 0) return `${days}days ${hours}h`;
   if (hours > 0) return `${hours}h ${minutes}m`;
   if (minutes > 0) return `${minutes}m${seconds ? ` ${seconds}s` : ""}`;
   return `${seconds}s`;
@@ -57,7 +57,11 @@ export function selectConstrainedWindow(
 }
 
 export function formatWindowDuration(minutes: number): string {
-  if (minutes === 10_080) return "7天";
+  if (minutes === 10_080) return "1周";
+  return formatCompactWindowDuration(minutes);
+}
+
+export function formatCompactWindowDuration(minutes: number): string {
   if (minutes >= 1_440 && minutes % 1_440 === 0) return `${minutes / 1_440}d`;
   if (minutes >= 60 && minutes % 60 === 0) return `${minutes / 60}h`;
   return `${minutes}m`;

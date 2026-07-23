@@ -32,18 +32,6 @@ export function loadPreferences(): AppearancePreferences {
   }
 }
 
-export function savePreferences(preferences: AppearancePreferences): void {
-  if (typeof localStorage === "undefined") return;
-  try {
-    localStorage.setItem(PREFERENCES_KEY, JSON.stringify({
-      accent: isValidAccent(preferences.accent) ? preferences.accent.toUpperCase() : DEFAULT_PREFERENCES.accent,
-      scale: clampScale(preferences.scale),
-    }));
-  } catch {
-    // Local appearance preferences are optional; storage failures stay local and non-sensitive.
-  }
-}
-
 export function contrastForeground(accent: string): "#000000" | "#FFFFFF" {
   const channels = [accent.slice(1, 3), accent.slice(3, 5), accent.slice(5, 7)]
     .map((channel) => Number.parseInt(channel, 16) / 255)

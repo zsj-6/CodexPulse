@@ -1,25 +1,18 @@
 import { waitFor } from "@testing-library/react";
-import { LogicalSize, PhysicalPosition, PhysicalSize } from "@tauri-apps/api/dpi";
+import { LogicalSize } from "@tauri-apps/api/dpi";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  clampWindowPosition,
   createLatestWindowResizer,
   resizeCapsuleWindow,
   windowLogicalSize,
 } from "./windowSizing";
 
 const native = vi.hoisted(() => ({
-  currentMonitor: vi.fn(),
-  outerPosition: vi.fn(),
-  setPosition: vi.fn(),
   setSize: vi.fn(),
 }));
 
 vi.mock("@tauri-apps/api/window", () => ({
-  currentMonitor: native.currentMonitor,
   getCurrentWindow: () => ({
-    outerPosition: native.outerPosition,
-    setPosition: native.setPosition,
     setSize: native.setSize,
   }),
 }));
@@ -34,9 +27,6 @@ describe("window sizing", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     Object.defineProperty(globalThis, "__TAURI_INTERNALS__", { configurable: true, value: {} });
-    native.outerPosition.mockResolvedValue(new PhysicalPosition(100, 100));
-    native.currentMonitor.mockResolvedValue(null);
-    native.setPosition.mockResolvedValue(undefined);
     native.setSize.mockResolvedValue(undefined);
   });
 
@@ -44,32 +34,30 @@ describe("window sizing", () => {
     Reflect.deleteProperty(globalThis, "__TAURI_INTERNALS__");
   });
 
-  it("uses the exact 228×34 logical compact size at 100%", () => {
-    expect(windowLogicalSize(false, 1)).toEqual({ width: 228, height: 34 });
+  it("keeps the approved exact 228×40 logical compact size at 100%", () => {
+    expect(windowLogicalSize(false, 1)).toEqual({ width: 228, height: 40 });
   });
 
   it("scales compact and expanded logical dimensions", () => {
-    expect(windowLogicalSize(false, 0.75)).toEqual({ width: 171, height: 26 });
-    expect(windowLogicalSize(false, 1.5)).toEqual({ width: 342, height: 51 });
-    expect(windowLogicalSize(true, 1.5)).toEqual({ width: 450, height: 570 });
+    expect(windowLogicalSize(false, 0.75)).toEqual({ width: 171, height: 30 });
+    expect(windowLogicalSize(false, 1.5)).toEqual({ width: 342, height: 60 });
+    expect(windowLogicalSize(true, 1.5, "overview")).toEqual({ width: 420, height: 495 });
+    expect(windowLogicalSize(true, 1.5, "trend")).toEqual({ width: 420, height: 525 });
+    expect(windowLogicalSize(true, 1.5, "heatmap")).toEqual({ width: 420, height: 552 });
   });
 
-  it("resizes with logical CSS dimensions and clamps with physical monitor coordinates", async () => {
-    native.outerPosition.mockResolvedValue(new PhysicalPosition(1800, 1040));
-    native.currentMonitor.mockResolvedValue({
-      scaleFactor: 1.5,
-      workArea: {
-        position: new PhysicalPosition(0, 0),
-        size: new PhysicalSize(1920, 1080),
-      },
-    });
+  it("grows above the view target for measured normal-flow content and shrinks back to target", () => {
+    expect(windowLogicalSize(true, 1, "overview", 410)).toEqual({ width: 280, height: 410 });
+    expect(windowLogicalSize(true, 1, "overview", 300)).toEqual({ width: 280, height: 330 });
+    expect(windowLogicalSize(true, 1.5, "heatmap", 410)).toEqual({ width: 420, height: 615 });
+  });
 
+  it("resizes with only a logical size and leaves position to Rust", async () => {
     await resizeCapsuleWindow(false, 1);
 
     const size = native.setSize.mock.calls[0][0];
     expect(size).toBeInstanceOf(LogicalSize);
-    expect(size).toMatchObject({ width: 228, height: 34 });
-    expect(native.setPosition.mock.calls[0][0]).toMatchObject({ x: 1578, y: 1029 });
+    expect(size).toMatchObject({ width: 228, height: 40 });
   });
 
   it("serializes native resizes and skips obsolete queued requests", async () => {
@@ -92,19 +80,24 @@ describe("window sizing", () => {
     expect(applied).toEqual([1, 1.5]);
   });
 
-  it("clamps the resized window to an offset monitor work area", () => {
-    expect(clampWindowPosition(
-      { x: 2500, y: 1300 },
-      { width: 450, height: 570 },
-      { position: { x: 1920, y: 40 }, size: { width: 1920, height: 1040 } },
-    )).toEqual({ x: 2500, y: 510 });
+  it("keeps the latest measured content height when queued resize requests race", async () => {
+    const firstGate = deferred();
+    const applied: Array<number | undefined> = [];
+    const operation = vi.fn(async (_expanded: boolean, _scale: number, _view?: string, contentHeight?: number) => {
+      if (contentHeight === 380) await firstGate.promise;
+      applied.push(contentHeight);
+    });
+    const resize = createLatestWindowResizer(operation);
+
+    const first = resize(true, 1, "heatmap", 380);
+    await waitFor(() => expect(operation).toHaveBeenCalledTimes(1));
+    const obsolete = resize(true, 1, "overview", 420);
+    const latest = resize(true, 1.5, "trend", 360);
+    firstGate.resolve();
+    await Promise.all([first, obsolete, latest]);
+
+    expect(applied).toEqual([380, 360]);
+    expect(operation).toHaveBeenLastCalledWith(true, 1.5, "trend", 360);
   });
 
-  it("pins oversized windows to the work-area origin", () => {
-    expect(clampWindowPosition(
-      { x: -500, y: -500 },
-      { width: 500, height: 500 },
-      { position: { x: 0, y: 0 }, size: { width: 300, height: 200 } },
-    )).toEqual({ x: 0, y: 0 });
-  });
 });

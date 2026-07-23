@@ -21,7 +21,7 @@
         "transparent": true,
         "shadow": false,
         "alwaysOnTop": true,
-        "visible": true
+        "visible": false
       }
     ],
     "security": {
